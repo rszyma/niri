@@ -1811,17 +1811,23 @@ impl Tty {
             presentation_time
         };
 
-        if output_state
-            .vblank_throttle
-            .throttle(refresh_interval, time, move |state| {
-                let meta = DrmEventMetadata {
-                    sequence: meta.sequence,
-                    time: DrmEventTime::Monotonic(Duration::ZERO),
-                };
+        let presentation_mode = surface
+            .compositor
+            .pending_frame()
+            .map(|frame| frame.presentation_mode);
 
-                let tty = state.backend.tty();
-                tty.on_vblank(&mut state.niri, node, crtc, meta);
-            })
+        if presentation_mode != Some(PresentationMode::Async)
+            && output_state
+                .vblank_throttle
+                .throttle(refresh_interval, time, move |state| {
+                    let meta = DrmEventMetadata {
+                        sequence: meta.sequence,
+                        time: DrmEventTime::Monotonic(Duration::ZERO),
+                    };
+
+                    let tty = state.backend.tty();
+                    tty.on_vblank(&mut state.niri, node, crtc, meta);
+                })
         {
             // Throttled.
             return;
@@ -1874,8 +1880,11 @@ impl Tty {
 
                 // FIXME: ideally should be monotonically increasing for a surface.
                 let seq = meta.sequence as u64;
-                let mut flags = wp_presentation_feedback::Kind::Vsync
-                    | wp_presentation_feedback::Kind::HwCompletion;
+                let mut flags = wp_presentation_feedback::Kind::HwCompletion;
+
+                if presentation_mode != Some(PresentationMode::Async) {
+                    flags.insert(wp_presentation_feedback::Kind::Vsync);
+                }
 
                 if !presentation_time.is_zero() {
                     flags.insert(wp_presentation_feedback::Kind::HwClock);
