@@ -64,7 +64,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::niri::{Niri, RedrawState, State};
+use crate::niri::{Niri, OutputState, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
@@ -1780,16 +1780,15 @@ impl Tty {
 
         output_state.frame_clock.presented(presentation_time);
 
-        if redraw_needed || output_state.unfinished_animations_remain {
+        let needs_redraw = redraw_needed || output_state.unfinished_animations_remain;
+        if needs_redraw {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(surface.vblank_frame_name);
             surface.vblank_frame = Some(vblank_frame);
-
-            niri.queue_redraw(&output);
-        } else {
-            niri.send_frame_callbacks(&output);
         }
+
+        schedule_after_vblank(niri, output, presentation_time, needs_redraw);
     }
 
     fn on_estimated_vblank_timer(&self, niri: &mut Niri, output: Output) {
@@ -1818,11 +1817,21 @@ impl Tty {
             }
         }
 
-        if output_state.unfinished_animations_remain {
-            niri.queue_redraw(&output);
-        } else {
-            niri.send_frame_callbacks(&output);
-        }
+        let needs_redraw = output_state.unfinished_animations_remain;
+        // With VRR, no VBlank happened here: the display waits for the next frame, so a render
+        // delay would only hold it back.
+        let vblank = output_state
+            .frame_clock
+            .refresh_interval()
+            .filter(|_| !output_state.frame_clock.vrr())
+            .map(|refresh| {
+                output_state
+                    .frame_clock
+                    .next_presentation_time()
+                    .saturating_sub(refresh)
+            })
+            .unwrap_or_default();
+        schedule_after_vblank(niri, output, vblank, needs_redraw);
     }
 
     pub fn seat_name(&self) -> String {
@@ -2928,6 +2937,94 @@ fn suspend() -> anyhow::Result<()> {
     .context("error suspending")?;
 
     Ok(())
+}
+
+/// How long to wait after a VBlank before redrawing, so that the redraw starts
+/// `max_render_time` before the next VBlank and takes the newest client buffers.
+///
+/// With VRR, the next VBlank comes a refresh of the fastest rate after this one at the earliest,
+/// so the delay costs nothing. A redraw that runs late delays that VBlank instead of missing it,
+/// and the later VBlanks follow from there.
+fn render_delay(
+    max_render_time: Option<Duration>,
+    output_state: &OutputState,
+    presentation_time: Duration,
+) -> Option<Duration> {
+    let max_render_time = max_render_time?;
+    if presentation_time.is_zero() {
+        return None;
+    }
+    let refresh_interval = output_state.frame_clock.refresh_interval()?;
+    let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time)?;
+    let delay = deadline.checked_sub(get_monotonic_time())?;
+    (!delay.is_zero()).then_some(delay)
+}
+
+/// After a VBlank, real or estimated: redraws now, or with a render delay when the timer fires.
+fn schedule_after_vblank(
+    niri: &mut Niri,
+    output: Output,
+    presentation_time: Duration,
+    needs_redraw: bool,
+) {
+    let max_render_time = niri
+        .config
+        .borrow()
+        .debug
+        .max_render_time
+        .map(|ms| ms.0)
+        .filter(|ms| *ms > 0.)
+        .map(|ms| Duration::from_secs_f64(ms / 1000.));
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    match render_delay(max_render_time, output_state, presentation_time) {
+        // Also without a redraw to do: then a client commit during the delay waits for the timer,
+        // instead of redrawing at once and showing a frame almost a refresh old.
+        Some(delay) => {
+            queue_delayed_redraw(niri, output.clone(), delay, needs_redraw);
+            if !needs_redraw {
+                niri.send_frame_callbacks(&output);
+            }
+        }
+        None if needs_redraw => niri.queue_redraw(&output),
+        None => niri.send_frame_callbacks(&output),
+    }
+}
+
+fn queue_delayed_redraw(niri: &mut Niri, output: Output, delay: Duration, redraw_needed: bool) {
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    if let Some(token) = output_state.render_delay_timer.take() {
+        niri.event_loop.remove(token);
+    }
+    // WaitingForVBlank holds back queued redraws until the timer fires.
+    output_state.redraw_state = RedrawState::WaitingForVBlank { redraw_needed };
+
+    let timer_output = output.clone();
+    let token = niri
+        .event_loop
+        .insert_source(Timer::from_duration(delay), move |_, _, data| {
+            on_render_delay_timer(&mut data.niri, &timer_output);
+            TimeoutAction::Drop
+        })
+        .unwrap();
+    niri.output_state
+        .get_mut(&output)
+        .unwrap()
+        .render_delay_timer = Some(token);
+}
+
+fn on_render_delay_timer(niri: &mut Niri, output: &Output) {
+    let Some(output_state) = niri.output_state.get_mut(output) else {
+        return;
+    };
+    output_state.render_delay_timer = None;
+    let RedrawState::WaitingForVBlank { redraw_needed } = output_state.redraw_state else {
+        niri.queue_redraw(output);
+        return;
+    };
+    output_state.redraw_state = RedrawState::Idle;
+    if redraw_needed {
+        niri.queue_redraw(output);
+    }
 }
 
 fn queue_estimated_vblank_timer(
