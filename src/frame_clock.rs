@@ -44,6 +44,10 @@ impl FrameClock {
         self.vrr
     }
 
+    pub fn last_presentation_time(&self) -> Option<Duration> {
+        self.last_presentation_time
+    }
+
     pub fn presented(&mut self, presentation_time: Duration) {
         if presentation_time.is_zero() {
             // Not interested in these.

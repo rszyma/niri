@@ -1,4 +1,7 @@
 use std::path::PathBuf;
+use std::time::Duration;
+
+use knuffel::errors::DecodeError;
 
 use crate::utils::{Flag, FloatOrInt, MergeWith};
 
@@ -25,7 +28,7 @@ pub struct Debug {
     pub honor_xdg_activation_with_invalid_serial: bool,
     pub deactivate_unfocused_windows: bool,
     pub skip_cursor_only_updates_during_vrr: bool,
-    pub max_render_time: Option<FloatOrInt<0, 1000>>,
+    pub max_render_time: MaxRenderTime,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -73,7 +76,7 @@ pub struct DebugPart {
     #[knuffel(child)]
     pub skip_cursor_only_updates_during_vrr: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
-    pub max_render_time: Option<FloatOrInt<0, 1000>>,
+    pub max_render_time: Option<MaxRenderTime>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -100,12 +103,9 @@ impl MergeWith<DebugPart> for Debug {
             skip_cursor_only_updates_during_vrr,
         );
 
-        merge_clone_opt!(
-            (self, part),
-            preview_render,
-            render_drm_device,
-            max_render_time
-        );
+        merge_clone!((self, part), max_render_time);
+
+        merge_clone_opt!((self, part), preview_render, render_drm_device);
 
         self.ignored_drm_devices
             .extend(part.ignored_drm_devices.iter().cloned());
@@ -116,4 +116,81 @@ impl MergeWith<DebugPart> for Debug {
 pub enum PreviewRender {
     Screencast,
     ScreenCapture,
+}
+
+/// How long before a VBlank niri starts to composite.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub enum MaxRenderTime {
+    /// Measure the render time and learn the margin from missed VBlanks.
+    #[default]
+    Adaptive,
+    /// A fixed number of milliseconds. 0 turns the render delay off.
+    Ms(f64),
+}
+
+impl MaxRenderTime {
+    pub fn is_adaptive(self) -> bool {
+        self == Self::Adaptive
+    }
+
+    /// The fixed max render time, or `None` when adaptive or off.
+    pub fn fixed(self) -> Option<Duration> {
+        match self {
+            Self::Ms(ms) if ms > 0. => Some(Duration::from_secs_f64(ms / 1000.)),
+            _ => None,
+        }
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for MaxRenderTime {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        <FloatOrInt<0, 1000> as knuffel::DecodeScalar<S>>::type_check(type_name, ctx);
+    }
+
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        match &**val {
+            knuffel::ast::Literal::String(ref s) if &**s == "adaptive" => Ok(Self::Adaptive),
+            knuffel::ast::Literal::String(_) => {
+                ctx.emit_error(DecodeError::conversion(
+                    val,
+                    "expected \"adaptive\" or a number of milliseconds",
+                ));
+                Ok(Self::default())
+            }
+            _ => FloatOrInt::<0, 1000>::raw_decode(val, ctx).map(|ms| Self::Ms(ms.0)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Config;
+
+    fn parse(value: &str) -> Option<MaxRenderTime> {
+        let text = format!("debug {{\n    max-render-time {value}\n}}");
+        Config::parse_mem(&text)
+            .ok()
+            .map(|c| c.debug.max_render_time)
+    }
+
+    #[test]
+    fn parse_max_render_time() {
+        assert_eq!(parse("\"adaptive\""), Some(MaxRenderTime::Adaptive));
+        assert_eq!(parse("4.5"), Some(MaxRenderTime::Ms(4.5)));
+        assert_eq!(parse("3"), Some(MaxRenderTime::Ms(3.)));
+        assert_eq!(parse("0"), Some(MaxRenderTime::Ms(0.)));
+        assert_eq!(parse("\"auto\""), None);
+        assert_eq!(parse("2000"), None);
+        assert_eq!(
+            Config::default().debug.max_render_time,
+            MaxRenderTime::Adaptive
+        );
+    }
 }

@@ -14,6 +14,7 @@ use anyhow::{anyhow, bail, ensure, Context};
 use bytemuck::cast_slice_mut;
 use drm_ffi::drm_mode_modeinfo;
 use libc::dev_t;
+use niri_config::debug::MaxRenderTime;
 use niri_config::output::Modeline;
 use niri_config::{Config, OutputName};
 use niri_ipc::{HSyncPolarity, VSyncPolarity};
@@ -64,7 +65,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::niri::{Niri, OutputState, RedrawState, State};
+use crate::niri::{FrameDetails, Niri, OutputState, RedrawState, RenderTimes, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
@@ -1689,6 +1690,42 @@ impl Tty {
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
 
+        if let Some(target) = output_state.render_target.take() {
+            if let (false, Some(refresh)) = (presentation_time.is_zero(), refresh_interval) {
+                // With VRR, a late frame does not miss its VBlank but delays it, and the display
+                // shows it as soon as the flip arrives.
+                let tolerance = if output_state.frame_clock.vrr() {
+                    RenderTimes::VRR_LATE_TOLERANCE
+                } else {
+                    refresh / 2
+                };
+                let missed = presentation_time > target + tolerance;
+                output_state
+                    .render_times
+                    .set_vrr(output_state.frame_clock.vrr());
+                if output_state.steady_vblank {
+                    output_state
+                        .render_times
+                        .record_deadline(missed, presentation_time);
+                } else {
+                    output_state.render_times.skip_deadline();
+                }
+            }
+        }
+
+        // After a slower refresh with VRR, the display may take longer than a refresh to show the
+        // next frame (low framerate compensation, limits on refresh changes), whatever niri does.
+        output_state.steady_vblank = match (
+            output_state.frame_clock.vrr(),
+            refresh_interval,
+            output_state.frame_clock.last_presentation_time(),
+        ) {
+            (true, Some(refresh), Some(last)) if !presentation_time.is_zero() => {
+                presentation_time.saturating_sub(last) <= refresh * 3 / 2
+            }
+            _ => true,
+        };
+
         let time = if presentation_time.is_zero() {
             now
         } else {
@@ -1936,11 +1973,28 @@ impl Tty {
             flags
         };
 
+        // Measured frames wait for the GPU, so that their render time includes it.
+        let now = get_monotonic_time();
+        let render_start = niri
+            .output_state
+            .get_mut(output)
+            .and_then(|state| {
+                let refresh = state.frame_clock.refresh_interval().unwrap_or_default();
+                // A start older than a refresh is left from a redraw that did not happen, such as
+                // with monitors off or on another VT.
+                state
+                    .render_start
+                    .take()
+                    .filter(|start| now.saturating_sub(*start) < refresh)
+            })
+            .filter(|_| self.config.borrow().debug.max_render_time.is_adaptive());
+
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
+                    || render_start.is_some()
                     || self
                         .config
                         .borrow()
@@ -1986,6 +2040,16 @@ impl Tty {
                             // will no longer overwrite this frame and will wait for a VBlank.
                             output_state.frame_callback_sequence =
                                 output_state.frame_callback_sequence.wrapping_add(1);
+
+                            if let Some(start) = render_start {
+                                let render_time = get_monotonic_time().saturating_sub(start);
+                                output_state.render_times.record(render_time);
+                                output_state.render_times.record_details(FrameDetails {
+                                    render_time,
+                                    available: target_presentation_time.saturating_sub(start),
+                                });
+                                output_state.render_target = Some(target_presentation_time);
+                            }
 
                             return RenderResult::Submitted;
                         }
@@ -2946,15 +3010,20 @@ fn suspend() -> anyhow::Result<()> {
 /// so the delay costs nothing. A redraw that runs late delays that VBlank instead of missing it,
 /// and the later VBlanks follow from there.
 fn render_delay(
-    max_render_time: Option<Duration>,
+    max_render_time: MaxRenderTime,
     output_state: &OutputState,
     presentation_time: Duration,
 ) -> Option<Duration> {
-    let max_render_time = max_render_time?;
     if presentation_time.is_zero() {
         return None;
     }
     let refresh_interval = output_state.frame_clock.refresh_interval()?;
+    let max_render_time = match max_render_time {
+        MaxRenderTime::Adaptive => output_state
+            .render_times
+            .max_render_time(RenderTimes::INITIAL, refresh_interval),
+        MaxRenderTime::Ms(_) => max_render_time.fixed()?,
+    };
     let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time)?;
     let delay = deadline.checked_sub(get_monotonic_time())?;
     (!delay.is_zero()).then_some(delay)
@@ -2967,14 +3036,7 @@ fn schedule_after_vblank(
     presentation_time: Duration,
     needs_redraw: bool,
 ) {
-    let max_render_time = niri
-        .config
-        .borrow()
-        .debug
-        .max_render_time
-        .map(|ms| ms.0)
-        .filter(|ms| *ms > 0.)
-        .map(|ms| Duration::from_secs_f64(ms / 1000.));
+    let max_render_time = niri.config.borrow().debug.max_render_time;
     let output_state = niri.output_state.get_mut(&output).unwrap();
     match render_delay(max_render_time, output_state, presentation_time) {
         // Also without a redraw to do: then a client commit during the delay waits for the timer,
@@ -2985,7 +3047,14 @@ fn schedule_after_vblank(
                 niri.send_frame_callbacks(&output);
             }
         }
-        None if needs_redraw => niri.queue_redraw(&output),
+        None if needs_redraw => {
+            // Without a VBlank time, as after an estimated VBlank with VRR, there is no deadline
+            // to measure against.
+            if max_render_time.is_adaptive() && !presentation_time.is_zero() {
+                output_state.render_start = Some(get_monotonic_time());
+            }
+            niri.queue_redraw(&output);
+        }
         None => niri.send_frame_callbacks(&output),
     }
 }
@@ -2999,10 +3068,11 @@ fn queue_delayed_redraw(niri: &mut Niri, output: Output, delay: Duration, redraw
     output_state.redraw_state = RedrawState::WaitingForVBlank { redraw_needed };
 
     let timer_output = output.clone();
+    let deadline = get_monotonic_time() + delay;
     let token = niri
         .event_loop
         .insert_source(Timer::from_duration(delay), move |_, _, data| {
-            on_render_delay_timer(&mut data.niri, &timer_output);
+            on_render_delay_timer(&mut data.niri, &timer_output, deadline);
             TimeoutAction::Drop
         })
         .unwrap();
@@ -3012,7 +3082,7 @@ fn queue_delayed_redraw(niri: &mut Niri, output: Output, delay: Duration, redraw
         .render_delay_timer = Some(token);
 }
 
-fn on_render_delay_timer(niri: &mut Niri, output: &Output) {
+fn on_render_delay_timer(niri: &mut Niri, output: &Output, deadline: Duration) {
     let Some(output_state) = niri.output_state.get_mut(output) else {
         return;
     };
@@ -3022,9 +3092,15 @@ fn on_render_delay_timer(niri: &mut Niri, output: &Output) {
         return;
     };
     output_state.redraw_state = RedrawState::Idle;
-    if redraw_needed {
-        niri.queue_redraw(output);
+    if !redraw_needed {
+        return;
     }
+    if niri.config.borrow().debug.max_render_time.is_adaptive() {
+        // From the time the timer should have fired, so that a late wakeup counts as render time.
+        let now = get_monotonic_time();
+        output_state.render_start = Some(now.min(deadline));
+    }
+    niri.queue_redraw(output);
 }
 
 fn queue_estimated_vblank_timer(

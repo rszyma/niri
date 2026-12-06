@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -476,6 +476,14 @@ pub struct OutputState {
     pub frame_callback_sequence: u32,
     /// Timer that starts a redraw `max-render-time` before the next VBlank.
     pub render_delay_timer: Option<RegistrationToken>,
+    /// When the redraw after a VBlank started, for the adaptive render delay.
+    pub render_start: Option<Duration>,
+    /// Target VBlank of the measured frame waiting to be presented.
+    pub render_target: Option<Duration>,
+    /// Whether the last VBlank came about a refresh after the one before, so that frames
+    /// targeting the next one say something about the margin.
+    pub steady_vblank: bool,
+    pub render_times: RenderTimes,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -486,6 +494,315 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+}
+
+/// Recent render times of an output, for the adaptive render delay.
+#[derive(Debug, Default)]
+pub struct RenderTimes {
+    samples: VecDeque<Duration>,
+    /// Extra margin above the floor after missed VBlanks; decays back to the floor.
+    miss_extra: Duration,
+    /// Learned lowest miss margin.
+    floor: Floor,
+    /// When the last measured frame was presented, for the decay of the miss margin.
+    last_presented: Option<Duration>,
+    /// The measured frame waiting to be presented.
+    pending: Option<FrameDetails>,
+}
+
+/// A measured frame, kept in case it misses its VBlank.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameDetails {
+    /// From the scheduled start of the redraw until the frame was queued.
+    pub render_time: Duration,
+    /// From the scheduled start of the redraw until its target VBlank.
+    pub available: Duration,
+}
+
+/// Learned margin for what niri cannot measure after it queues a frame: the driver's commit, the
+/// VBlank, the client's buffer. It depends on the hardware and the client, so no fixed value fits.
+///
+/// Misses of frames that had at least the floor (and at most its maximum) left after queueing say
+/// the floor is too small, but only when they repeat: a floor that is too small misses again
+/// whenever the decaying miss margin reaches it, while isolated slips happen at any margin. A rise
+/// that does not make the misses rarer is undone, as those misses do not depend on the margin, and
+/// rises pause for a while for misses that had at least the floor from before that rise left.
+/// Misses with less, which that rise did not test, can still raise it. After a quiet hold, the
+/// floor probes one step lower; a probe that has to be undone doubles the hold, and one that holds
+/// resets it, as the misses which made it longer no longer apply.
+#[derive(Debug)]
+struct Floor {
+    value: Duration,
+    /// With VRR, a miss costs only how late it was, so the floor probes lower more often.
+    vrr: bool,
+    /// Since when `value` holds, or when measuring started.
+    since: Option<Duration>,
+    /// When a frame with at least the floor left last missed.
+    last_miss: Option<Duration>,
+    /// The last rise, until it holds for `CONFIRM` or is undone.
+    rise: Option<FloorRise>,
+    /// The floor before the last probe lower, until the probe holds for `CONFIRM` or is undone.
+    probed_from: Option<Duration>,
+    hold: Duration,
+    paused_until: Option<Duration>,
+    /// While paused, misses with at least this much spare do not raise the floor.
+    paused_from: Duration,
+    pause: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FloorRise {
+    /// The floor before the rise, to return to if the rise does not help.
+    base: Duration,
+    at: Duration,
+    /// Time between the two misses which caused the rise.
+    interval: Duration,
+}
+
+impl Default for Floor {
+    fn default() -> Self {
+        Self {
+            value: Self::INITIAL,
+            vrr: false,
+            since: None,
+            last_miss: None,
+            rise: None,
+            probed_from: None,
+            hold: Self::MIN_HOLD,
+            paused_until: None,
+            paused_from: Duration::ZERO,
+            pause: Self::MIN_PAUSE,
+        }
+    }
+}
+
+impl Floor {
+    const INITIAL: Duration = Duration::from_millis(1);
+    const MIN: Duration = Duration::from_micros(250);
+    const MAX: Duration = Duration::from_millis(3);
+    const STEP: Duration = Duration::from_micros(100);
+    /// Two misses within this count as repeated.
+    const WINDOW: Duration = Duration::from_secs(30);
+    /// A rise without repeated misses for this long is kept.
+    const CONFIRM: Duration = Duration::from_secs(120);
+    const MIN_HOLD: Duration = Duration::from_secs(120);
+    const MAX_HOLD: Duration = Duration::from_secs(3840);
+    const MIN_PAUSE: Duration = Duration::from_secs(600);
+    const MAX_PAUSE: Duration = Duration::from_secs(7200);
+    const VRR_CONFIRM: Duration = Duration::from_secs(30);
+    const VRR_MIN_HOLD: Duration = Duration::from_secs(10);
+    const VRR_MAX_HOLD: Duration = Duration::from_secs(160);
+
+    fn confirm(&self) -> Duration {
+        if self.vrr {
+            Self::VRR_CONFIRM
+        } else {
+            Self::CONFIRM
+        }
+    }
+
+    fn min_hold(&self) -> Duration {
+        if self.vrr {
+            Self::VRR_MIN_HOLD
+        } else {
+            Self::MIN_HOLD
+        }
+    }
+
+    fn max_hold(&self) -> Duration {
+        if self.vrr {
+            Self::VRR_MAX_HOLD
+        } else {
+            Self::MAX_HOLD
+        }
+    }
+
+    fn set_vrr(&mut self, vrr: bool) {
+        if self.vrr != vrr {
+            self.vrr = vrr;
+            self.hold = self.min_hold();
+        }
+    }
+
+    /// Records a miss of a frame which had `spare` left after it was queued.
+    fn on_miss(&mut self, now: Duration, spare: Duration) {
+        self.since.get_or_insert(now);
+        if spare < self.value {
+            // The frame itself was late, which the render times cover.
+            return;
+        }
+        if spare > Self::MAX {
+            // No floor could have prevented this miss.
+            return;
+        }
+
+        let previous = self.last_miss.replace(now);
+        let Some(interval) = previous
+            .map(|previous| now.saturating_sub(previous))
+            .filter(|interval| *interval <= Self::WINDOW)
+        else {
+            return;
+        };
+
+        if let Some(from) = self.probed_from.take() {
+            // The probe lower was too low. Going back to the value before it is no rise,
+            // so this happens also while rises are paused.
+            self.value = from;
+            self.since = Some(now);
+            self.hold = (self.hold * 2).min(self.max_hold());
+            return;
+        }
+
+        if let Some(rise) = self.rise {
+            if interval < rise.interval * 2 {
+                // The misses did not get rarer, so they do not depend on the margin.
+                self.value = rise.base;
+                self.since = Some(now);
+                self.rise = None;
+                self.paused_until = Some(now + self.pause);
+                self.paused_from = rise.base;
+                self.pause = (self.pause * 2).min(Self::MAX_PAUSE);
+                return;
+            }
+        }
+
+        if spare >= self.paused_from && self.paused_until.is_some_and(|until| now < until) {
+            return;
+        }
+
+        let base = self.rise.map_or(self.value, |rise| rise.base);
+        self.rise = Some(FloorRise {
+            base,
+            at: now,
+            interval,
+        });
+        self.value = (spare + Self::STEP)
+            .max(self.value + Self::STEP)
+            .min(Self::MAX);
+        self.since = Some(now);
+    }
+
+    /// Records a measured frame which made its VBlank.
+    fn on_hit(&mut self, now: Duration) {
+        let since = *self.since.get_or_insert(now);
+        if self
+            .rise
+            .is_some_and(|rise| now.saturating_sub(rise.at) >= self.confirm())
+        {
+            self.rise = None;
+        }
+        if self.probed_from.is_some() && now.saturating_sub(since) >= self.confirm() {
+            self.probed_from = None;
+            self.hold = self.min_hold();
+        }
+        // Probe lower only after `hold` without misses of frames which had the floor left,
+        // so that misses which rises cannot fix (or which come while rises are paused)
+        // do not let the floor sink.
+        let quiet_since = self.last_miss.map_or(since, |miss| miss.max(since));
+        if self.rise.is_none()
+            && now.saturating_sub(quiet_since) >= self.hold
+            && self.value > Self::MIN
+        {
+            self.probed_from = Some(self.value);
+            self.value = self.value.saturating_sub(Self::STEP).max(Self::MIN);
+            self.since = Some(now);
+        }
+    }
+}
+
+impl RenderTimes {
+    const MAX_SAMPLES: usize = 256;
+    /// The budget stays at least this, and at least this below a refresh.
+    const EDGE: Duration = Duration::from_micros(500);
+    const MISS_STEP: Duration = Duration::from_micros(500);
+    /// With VRR, a miss delays the VBlank by how late it was instead of repeating a refresh.
+    const VRR_MISS_STEP: Duration = Duration::from_micros(100);
+    const MAX_MISS_MARGIN: Duration = Duration::from_millis(3);
+    /// The extra margin above the floor halves in this time, whatever the refresh rate.
+    const MISS_MARGIN_HALF_LIFE: Duration = Duration::from_secs(4);
+    /// Budget before any samples.
+    pub const INITIAL: Duration = Duration::from_millis(3);
+    /// With VRR, a frame presented later than its target by more than this missed it: the
+    /// display waited for the flip. Below it, the delay is within the noise of VBlank timestamps.
+    pub const VRR_LATE_TOLERANCE: Duration = Duration::from_micros(250);
+
+    /// Records the time from the start of a redraw until its frame was queued, GPU work included.
+    pub fn record(&mut self, render_time: Duration) {
+        if self.samples.len() == Self::MAX_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(render_time);
+    }
+
+    /// Keeps the details of the measured frame just queued.
+    pub fn record_details(&mut self, frame: FrameDetails) {
+        self.pending = Some(frame);
+    }
+
+    /// Makes misses cheaper with VRR: they raise the margin less, and the floor probes lower
+    /// sooner.
+    pub fn set_vrr(&mut self, vrr: bool) {
+        self.floor.set_vrr(vrr);
+    }
+
+    /// Forgets the measured frame just presented, as its target VBlank says nothing.
+    pub fn skip_deadline(&mut self) {
+        self.pending = None;
+    }
+
+    /// Records whether a measured frame was presented at its target VBlank.
+    pub fn record_deadline(&mut self, missed: bool, now: Duration) {
+        let frame = self.pending.take();
+        let elapsed = self
+            .last_presented
+            .replace(now)
+            .map_or(Duration::ZERO, |last| now.saturating_sub(last));
+        if missed {
+            // Only frames which niri redrew at its own deadline say anything about niri's margin.
+            // A frame redrawn at once because a client committed after the deadline was late
+            // through no fault of niri's, and raising the margin for it would only move
+            // the deadline earlier and make more client frames late.
+            if let Some(frame) = frame {
+                // A composite slower than usual by more than the floor means a busy GPU, which
+                // delays the flip after it too, so its miss says nothing about the floor.
+                if frame.render_time <= self.usual_render_time() + self.floor.value {
+                    let spare = frame.available.saturating_sub(frame.render_time);
+                    self.floor.on_miss(now, spare);
+                }
+                let step = if self.floor.vrr {
+                    Self::VRR_MISS_STEP
+                } else {
+                    Self::MISS_STEP
+                };
+                self.miss_extra = (self.miss_extra + step)
+                    .min(Self::MAX_MISS_MARGIN.saturating_sub(self.floor.value));
+            }
+        } else {
+            let half_lives = elapsed.as_secs_f64() / Self::MISS_MARGIN_HALF_LIFE.as_secs_f64();
+            self.miss_extra = self.miss_extra.mul_f64(0.5f64.powf(half_lives));
+            self.floor.on_hit(now);
+        }
+    }
+
+    fn miss_margin(&self) -> Duration {
+        self.floor.value + self.miss_extra
+    }
+
+    /// The median of the recent render times.
+    fn usual_render_time(&self) -> Duration {
+        let mut samples: Vec<_> = self.samples.iter().copied().collect();
+        samples.sort_unstable();
+        samples.get(samples.len() / 2).copied().unwrap_or_default()
+    }
+
+    /// The slowest recent render time plus the miss margin, or `initial` before any samples.
+    pub fn max_render_time(&self, initial: Duration, refresh_interval: Duration) -> Duration {
+        let upper = refresh_interval.saturating_sub(Self::EDGE).max(Self::EDGE);
+        let Some(slowest) = self.samples.iter().max() else {
+            return initial.min(upper);
+        };
+        (*slowest + self.miss_margin()).clamp(Self::EDGE, upper)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2871,6 +3188,10 @@ impl Niri {
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
             render_delay_timer: None,
+            render_start: None,
+            render_target: None,
+            steady_vblank: true,
+            render_times: RenderTimes::default(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -6532,5 +6853,408 @@ niri_render_elements! {
         Texture = PrimaryGpuTextureRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
+    }
+}
+
+#[cfg(test)]
+mod render_times_tests {
+    use std::time::Duration;
+
+    use super::{FrameDetails, RenderTimes};
+
+    const REFRESH: Duration = Duration::from_micros(5556);
+
+    fn ms(ms: f64) -> Duration {
+        Duration::from_secs_f64(ms / 1000.)
+    }
+
+    #[test]
+    fn uses_initial_before_samples() {
+        let times = RenderTimes::default();
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(3.));
+        assert_eq!(times.max_render_time(ms(10.), REFRESH), REFRESH - ms(0.5));
+    }
+
+    #[test]
+    fn slowest_sample_plus_margin() {
+        let mut times = RenderTimes::default();
+        times.record(ms(0.8));
+        times.record(ms(1.2));
+        times.record(ms(0.9));
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(2.2));
+    }
+
+    #[test]
+    fn old_samples_drop_out() {
+        let mut times = RenderTimes::default();
+        times.record(ms(4.));
+        for _ in 0..RenderTimes::MAX_SAMPLES {
+            times.record(ms(1.));
+        }
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(2.));
+    }
+
+    /// A miss of a frame which niri redrew at its deadline, and which was late itself (so the floor
+    /// stays).
+    fn late_miss(times: &mut RenderTimes, at: Duration) {
+        times.record_details(FrameDetails {
+            render_time: ms(0.1),
+            available: ms(0.1),
+        });
+        times.record_deadline(true, at);
+    }
+
+    #[test]
+    fn misses_add_margin_which_decays() {
+        let mut times = RenderTimes::default();
+        times.record(ms(1.));
+        late_miss(&mut times, Duration::ZERO);
+        late_miss(&mut times, Duration::ZERO);
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(3.));
+
+        for _ in 0..10 {
+            late_miss(&mut times, Duration::ZERO);
+        }
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(4.));
+
+        for second in 1..100 {
+            times.record_deadline(false, Duration::from_secs(second));
+        }
+        assert_near(times.max_render_time(ms(3.), REFRESH), ms(2.));
+    }
+
+    fn secs(secs: u64) -> Duration {
+        Duration::from_secs(secs)
+    }
+
+    fn assert_near(actual: Duration, expected: Duration) {
+        assert!(
+            actual.abs_diff(expected) < Duration::from_micros(2),
+            "{actual:?}"
+        );
+    }
+
+    /// A miss of a frame which rendered in 0.1 ms and had `spare` ms left after it was queued.
+    fn miss(times: &mut RenderTimes, at: u64, spare: f64) {
+        times.record_details(FrameDetails {
+            render_time: ms(0.1),
+            available: ms(0.1 + spare),
+        });
+        times.record_deadline(true, secs(at));
+    }
+
+    fn hit(times: &mut RenderTimes, at: u64) {
+        times.record_deadline(false, secs(at));
+    }
+
+    #[test]
+    fn vrr_misses_raise_the_margin_less() {
+        let mut times = RenderTimes::default();
+        times.set_vrr(true);
+        late_miss(&mut times, Duration::ZERO);
+        assert_near(times.miss_margin(), times.floor.value + ms(0.1));
+    }
+
+    #[test]
+    fn vrr_floor_probes_sooner_and_backs_off_less() {
+        let mut times = RenderTimes::default();
+        times.set_vrr(true);
+        hit(&mut times, 0);
+        hit(&mut times, 10);
+        assert_near(times.floor.value, ms(0.9));
+
+        miss(&mut times, 12, 0.95);
+        miss(&mut times, 14, 0.95);
+        assert_near(times.floor.value, ms(1.));
+        assert_eq!(times.floor.hold, secs(20));
+
+        for _ in 0..10 {
+            miss(&mut times, 15, 0.95);
+            miss(&mut times, 16, 0.95);
+        }
+        assert!(times.floor.hold <= secs(160));
+    }
+
+    #[test]
+    fn isolated_misses_keep_the_floor() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        for at in [100, 140, 180] {
+            miss(&mut times, at, 1.05);
+        }
+        assert_near(times.floor.value, ms(1.));
+    }
+
+    #[test]
+    fn misses_of_late_frames_keep_the_floor() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        miss(&mut times, 100, 0.2);
+        miss(&mut times, 105, 0.2);
+        assert_near(times.floor.value, ms(1.));
+    }
+
+    #[test]
+    fn repeated_misses_raise_the_floor_above_their_spare() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        miss(&mut times, 100, 1.05);
+        miss(&mut times, 108, 1.2);
+        assert_near(times.floor.value, ms(1.3));
+
+        // The misses stop, so the rise is kept, and later probes lower after the hold.
+        hit(&mut times, 200);
+        assert_near(times.floor.value, ms(1.3));
+        hit(&mut times, 228);
+        assert!(times.floor.rise.is_none());
+        assert_near(times.floor.value, ms(1.2));
+    }
+
+    #[test]
+    fn misses_with_more_spare_than_the_max_floor_keep_it() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        miss(&mut times, 100, 5.);
+        miss(&mut times, 105, 5.);
+        assert_near(times.floor.value, ms(1.));
+        assert!(times.miss_extra > Duration::ZERO);
+    }
+
+    #[test]
+    fn misses_of_slow_composites_keep_the_floor() {
+        // A busy GPU: composites which usually take 0.5 ms take 2.5 ms, and miss with 2 ms left.
+        let mut times = RenderTimes::default();
+        for _ in 0..100 {
+            times.record(ms(0.5));
+        }
+        hit(&mut times, 0);
+        for at in [100, 101] {
+            times.record(ms(2.5));
+            times.record_details(FrameDetails {
+                render_time: ms(2.5),
+                available: ms(4.5),
+            });
+            times.record_deadline(true, secs(at));
+        }
+        assert_near(times.floor.value, ms(1.));
+        assert!(times.miss_extra > Duration::ZERO);
+
+        // Composites as fast as usual which miss the same way do raise it.
+        for at in [110, 111] {
+            times.record(ms(0.5));
+            times.record_details(FrameDetails {
+                render_time: ms(0.5),
+                available: ms(2.5),
+            });
+            times.record_deadline(true, secs(at));
+        }
+        assert_near(times.floor.value, ms(2.1));
+    }
+
+    /// Frames at `hz` with direct-scanout render times of 0.05-0.25 ms, which miss when they had
+    /// less than `need` ms left after queueing, or at random (slips, at any margin).
+    struct Sim {
+        times: RenderTimes,
+        now: Duration,
+        seed: u64,
+    }
+
+    impl Sim {
+        fn new() -> Self {
+            Self {
+                times: RenderTimes::default(),
+                now: Duration::ZERO,
+                seed: 1,
+            }
+        }
+
+        fn random(&mut self) -> f64 {
+            self.seed = self
+                .seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.seed >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        /// Returns the misses which were not slips.
+        fn run(&mut self, hz: f64, seconds: f64, need: f64, slips_per_second: f64) -> u32 {
+            let refresh = Duration::from_secs_f64(1. / hz);
+            let end = self.now + Duration::from_secs_f64(seconds);
+            let mut margin_misses = 0;
+            while self.now < end {
+                let render = ms(0.05 + 0.2 * self.random().powi(4));
+                let budget = self.times.max_render_time(ms(3.), refresh);
+                let slip = self.random() < slips_per_second / hz;
+                let short = budget.saturating_sub(render) < ms(need);
+                if short && !slip {
+                    margin_misses += 1;
+                }
+                self.times.record(render);
+                self.times.record_details(FrameDetails {
+                    render_time: render,
+                    available: budget,
+                });
+                self.now += refresh;
+                self.times.record_deadline(short || slip, self.now);
+            }
+            margin_misses
+        }
+    }
+
+    #[test]
+    fn margin_misses_raise_the_floor_while_rises_are_paused_for_slips() {
+        for hz in [60., 180.] {
+            // Slips at any margin pause rises, then the floor probes lower while nothing misses.
+            let mut sim = Sim::new();
+            sim.run(hz, 12. * 60., 0.3, 0.2);
+            sim.run(hz, 14. * 60., 0.1, 0.);
+            assert!(sim
+                .times
+                .floor
+                .paused_until
+                .is_some_and(|until| until > sim.now));
+            assert!(sim.times.floor.value < ms(0.65));
+
+            // Frames which need 0.65 ms after queueing.
+            let misses = sim.run(hz, 4. * 60., 0.65, 0.);
+            assert!(misses <= 6, "{hz} Hz: {misses} misses");
+            assert!(sim.times.floor.value >= ms(0.65), "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn slips_alone_keep_the_floor() {
+        for hz in [60., 180.] {
+            let mut sim = Sim::new();
+            sim.run(hz, 30. * 60., 0.3, 0.2);
+            assert!(sim.times.floor.value <= ms(1.), "{hz} Hz");
+        }
+    }
+
+    #[test]
+    fn rise_which_does_not_help_is_undone_and_paused() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        miss(&mut times, 100, 1.05);
+        miss(&mut times, 108, 1.05);
+        assert_near(times.floor.value, ms(1.15));
+
+        // The misses repeat as often as before.
+        miss(&mut times, 112, 1.2);
+        miss(&mut times, 116, 1.2);
+        assert_near(times.floor.value, ms(1.));
+
+        // Rises pause.
+        miss(&mut times, 120, 1.05);
+        miss(&mut times, 124, 1.05);
+        assert_near(times.floor.value, ms(1.));
+    }
+
+    #[test]
+    fn rarer_misses_rise_further() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        miss(&mut times, 100, 1.05);
+        miss(&mut times, 104, 1.05);
+        assert_near(times.floor.value, ms(1.15));
+        miss(&mut times, 120, 1.2);
+        assert_near(times.floor.value, ms(1.3));
+    }
+
+    #[test]
+    fn misses_of_frames_not_redrawn_at_the_deadline_keep_the_margin() {
+        // A client committed after niri's deadline, and niri redrew at once: no frame details.
+        let mut times = RenderTimes::default();
+        times.record(ms(1.));
+        times.record_deadline(true, Duration::ZERO);
+        assert_eq!(times.miss_extra, Duration::ZERO);
+    }
+
+    #[test]
+    fn miss_margin_decays_the_same_at_any_refresh_rate() {
+        let margin_after_4s = |hz: u32| {
+            let mut times = RenderTimes::default();
+            late_miss(&mut times, Duration::ZERO);
+            for frame in 1..=4 * hz {
+                let at = Duration::from_secs_f64(f64::from(frame) / f64::from(hz));
+                times.record_deadline(false, at);
+            }
+            times.miss_margin()
+        };
+        // 1.5 ms after the miss, half of the 0.5 ms above the floor left after 4 s.
+        assert_near(margin_after_4s(60), ms(1.25));
+        assert_near(margin_after_4s(180), ms(1.25));
+    }
+
+    #[test]
+    fn floor_probes_lower_and_backs_off() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        hit(&mut times, 120);
+        assert_near(times.floor.value, ms(0.9));
+        hit(&mut times, 240);
+        assert_near(times.floor.value, ms(0.8));
+
+        // Too low: misses repeat, the probe is undone, and the next probe waits twice as long.
+        miss(&mut times, 250, 0.85);
+        miss(&mut times, 255, 0.85);
+        assert_near(times.floor.value, ms(0.9));
+        assert_eq!(times.floor.hold, secs(240));
+    }
+
+    #[test]
+    fn probe_which_holds_resets_the_hold() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        hit(&mut times, 120);
+        miss(&mut times, 130, 0.95);
+        miss(&mut times, 135, 0.95);
+        assert_near(times.floor.value, ms(1.));
+        assert_eq!(times.floor.hold, secs(240));
+
+        // The next probe holds, so the one after it comes after the shortest hold again.
+        hit(&mut times, 375);
+        assert_near(times.floor.value, ms(0.9));
+        hit(&mut times, 495);
+        assert_eq!(times.floor.hold, secs(120));
+        assert_near(times.floor.value, ms(0.8));
+    }
+
+    #[test]
+    fn floor_probes_only_after_quiet() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        // An isolated miss of a frame which had the floor left restarts the wait.
+        miss(&mut times, 100, 1.05);
+        hit(&mut times, 130);
+        assert_near(times.floor.value, ms(1.));
+        hit(&mut times, 220);
+        assert_near(times.floor.value, ms(0.9));
+    }
+
+    #[test]
+    fn paused_rises_neither_sink_nor_keep_a_bad_probe() {
+        let mut times = RenderTimes::default();
+        hit(&mut times, 0);
+        // A rise which does not help is undone, and rises pause for 10 minutes.
+        miss(&mut times, 100, 1.05);
+        miss(&mut times, 108, 1.05);
+        miss(&mut times, 112, 1.2);
+        miss(&mut times, 116, 1.2);
+        assert_near(times.floor.value, ms(1.));
+
+        // While misses keep coming, the floor does not probe lower.
+        for at in (136..=400).step_by(20) {
+            miss(&mut times, at, 1.05);
+            hit(&mut times, at + 1);
+        }
+        assert_near(times.floor.value, ms(1.));
+
+        // After a quiet hold it probes, and repeated misses undo the probe during the pause.
+        hit(&mut times, 520);
+        assert_near(times.floor.value, ms(0.9));
+        miss(&mut times, 530, 0.95);
+        miss(&mut times, 534, 0.95);
+        assert_near(times.floor.value, ms(1.));
     }
 }
