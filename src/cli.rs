@@ -113,6 +113,8 @@ pub enum Msg {
     Casts,
     /// Send a raw JSON request to the compositor, reading from stdin.
     RawRequest,
+    /// Print render time statistics every second until interrupted.
+    RenderTimes,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum)]

@@ -1745,6 +1745,13 @@ impl Tty {
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
 
+        if let Some(commit) = output_state.latched_commit.take() {
+            if !presentation_time.is_zero() {
+                let age = presentation_time.saturating_sub(commit);
+                output_state.render_times.record_content_age(age);
+            }
+        }
+
         if let Some(refresh) = refresh_interval {
             output_state
                 .render_times
@@ -1770,6 +1777,15 @@ impl Tty {
                     output_state.render_times.skip_deadline();
                 }
             }
+        }
+
+        if let (false, Some(last)) = (
+            presentation_time.is_zero(),
+            output_state.frame_clock.last_presentation_time(),
+        ) {
+            output_state
+                .render_times
+                .record_vblank_gap(presentation_time.saturating_sub(last));
         }
 
         // After a slower refresh with VRR, the display may take longer than a refresh to show the
@@ -2012,24 +2028,27 @@ impl Tty {
 
         // Measured frames wait for the GPU, so that their render time includes it.
         let now = get_monotonic_time();
-        let render_start = niri
+        let (render_start, wake_late) = niri
             .output_state
             .get_mut(output)
-            .and_then(|state| {
+            .map(|state| {
                 let refresh = state.frame_clock.refresh_interval().unwrap_or_default();
                 // A start older than a refresh is left from a redraw that did not happen, such as
                 // with monitors off or on another VT.
-                state
+                let start = state
                     .render_start
                     .take()
-                    .filter(|start| now.saturating_sub(*start) < refresh)
+                    .filter(|start| now.saturating_sub(*start) < refresh);
+                (start, state.render_wake_late.take())
             })
-            .filter(|_| self.config.borrow().debug.max_render_time.is_adaptive());
+            .filter(|_| self.config.borrow().debug.max_render_time.is_on())
+            .unwrap_or_default();
 
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
             Ok(res) => {
+                let direct_scanout = matches!(res.primary_element, PrimaryPlaneElement::Element(_));
                 let needs_sync = res.needs_sync()
                     || render_start.is_some()
                     || self
@@ -2081,12 +2100,22 @@ impl Tty {
                             // Put the Tracy frame back since we are expecting a VBlank.
                             surface.vblank_frame = vblank_frame;
 
+                            output_state
+                                .render_times
+                                .record_presented(render_start.is_some());
                             output_state.render_times.record_flip(get_monotonic_time());
+                            // Only frames with a new commit say how long content waited.
+                            output_state.latched_commit = niri
+                                .focused_commit
+                                .filter(|commit| output_state.queued_commit != Some(*commit));
+                            output_state.queued_commit = niri.focused_commit;
                             if let Some(start) = render_start {
                                 let render_time = get_monotonic_time().saturating_sub(start);
                                 output_state.render_times.record(render_time);
                                 output_state.render_times.record_details(FrameDetails {
                                     render_time,
+                                    wake_late,
+                                    direct_scanout,
                                     available: target_presentation_time.saturating_sub(start),
                                 });
                                 output_state.render_target = Some(target_presentation_time);
@@ -2113,6 +2142,12 @@ impl Tty {
             Err(err) => {
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
+            }
+        }
+
+        if render_start.is_some() {
+            if let Some(output_state) = niri.output_state.get_mut(output) {
+                output_state.render_times.record_not_presented();
             }
         }
 
