@@ -119,6 +119,8 @@ pub enum Request {
     OverviewState,
     /// Request information about screencasts.
     Casts,
+    /// Request render time statistics of each output (patched niri).
+    RenderTimes,
 }
 
 /// Reply from niri to client.
@@ -165,6 +167,63 @@ pub enum Response {
     OverviewState(Overview),
     /// Information about screencasts.
     Casts(Vec<Cast>),
+    /// Render time statistics.
+    ///
+    /// Map from output name to its statistics.
+    RenderTimes(HashMap<String, OutputRenderTimes>),
+}
+
+/// Render time statistics of an output.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct OutputRenderTimes {
+    /// Whether `max-render-time` is `"adaptive"`, so that niri measures render times.
+    pub adaptive: bool,
+    /// Refresh interval, in microseconds.
+    pub refresh_interval_us: Option<u64>,
+    /// Whether VRR is active, so that late frames delay the VBlank instead of missing it.
+    pub vrr: bool,
+    /// How long before the VBlank compositing starts, in microseconds, or `None` without a delay.
+    pub budget_us: Option<u64>,
+    /// Extra time added after missed VBlanks, in microseconds.
+    pub miss_margin_us: u64,
+    /// Learned lowest miss margin, in microseconds.
+    pub floor_us: u64,
+    /// Number of measured frames since niri started.
+    pub frames: u64,
+    /// Number of measured frames that missed their VBlank since niri started.
+    pub missed: u64,
+    /// Number of frames queued for presentation since niri started, measured or not.
+    pub presented: u64,
+    /// Number of presented frames whose redraw did not start from the render delay.
+    pub unmeasured: u64,
+    /// Number of measured redraws that queued no frame, such as with nothing new to show.
+    pub not_presented: u64,
+    /// Recent missed VBlanks, oldest first.
+    pub misses: Vec<RenderMiss>,
+    /// Number of presented frames with a content age since niri started.
+    pub content_aged: u64,
+    /// How old the focused window's newest commit was at recent presentations, in microseconds,
+    /// oldest first.
+    pub recent_content_age_us: Vec<u64>,
+    /// Most recent render times in microseconds, oldest first.
+    pub recent_us: Vec<u64>,
+}
+
+/// A measured frame that missed its VBlank.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RenderMiss {
+    /// Which miss this was, counting from 1 since niri started.
+    pub number: u64,
+    /// How much later than its target VBlank the frame was presented, in microseconds.
+    pub late_by_us: u64,
+    /// From the scheduled start of the redraw until the frame was queued, in microseconds.
+    pub render_us: u64,
+    /// How late the render delay timer fired, in microseconds, or `None` without a timer.
+    pub wake_late_us: Option<u64>,
+    /// Whether a client buffer went to the display without compositing.
+    pub direct_scanout: bool,
 }
 
 /// Overview information.

@@ -23,7 +23,7 @@ use crate::handlers::XDG_ACTIVATION_TOKEN_TIMEOUT;
 use crate::layout::{ActivateWindow, AddWindowTarget, LayoutElement as _};
 use crate::niri::{CastTarget, ClientState, LockState, State};
 use crate::utils::transaction::Transaction;
-use crate::utils::{is_mapped, send_scale_transform};
+use crate::utils::{get_monotonic_time, is_mapped, send_scale_transform};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped};
 
 impl CompositorHandler for State {
@@ -74,6 +74,11 @@ impl CompositorHandler for State {
 
         if is_sync_subsurface(surface) {
             return;
+        }
+
+        let focused = self.niri.layout.focus().map(|m| m.toplevel().wl_surface());
+        if focused == Some(&root_surface) {
+            self.niri.focused_commit = Some(get_monotonic_time());
         }
 
         if surface == &root_surface {

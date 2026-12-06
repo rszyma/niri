@@ -13,7 +13,7 @@ use std::{env, mem, thread};
 use _server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationsMode;
 use anyhow::{bail, ensure, Context};
 use calloop::futures::Scheduler;
-use niri_config::debug::PreviewRender;
+use niri_config::debug::{MaxRenderTime, PreviewRender};
 use niri_config::{
     Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
@@ -251,6 +251,9 @@ pub struct Niri {
     // Dmabuf readiness pre-commit hook for a surface.
     pub dmabuf_pre_commit_hook: HashMap<WlSurface, HookId>,
 
+    /// When the focused window last committed, for the content age in `niri msg render-times`.
+    pub focused_commit: Option<Duration>,
+
     /// Clients to notify about their blockers being cleared.
     pub blocker_cleared_tx: Sender<Client>,
     pub blocker_cleared_rx: Receiver<Client>,
@@ -478,8 +481,12 @@ pub struct OutputState {
     pub render_delay_timer: Option<RegistrationToken>,
     /// When the redraw after a VBlank started, for the adaptive render delay.
     pub render_start: Option<Duration>,
+    /// How late the render delay timer of this redraw fired.
+    pub render_wake_late: Option<Duration>,
     /// Target VBlank of the measured frame waiting to be presented.
     pub render_target: Option<Duration>,
+    /// Commit time of the focused window when the frame waiting to be presented was queued.
+    pub latched_commit: Option<Duration>,
     /// Whether the last VBlank came about a refresh after the one before, so that frames
     /// targeting the next one say something about the margin.
     pub steady_vblank: bool,
@@ -506,8 +513,24 @@ pub struct RenderTimes {
     floor: Floor,
     /// When the last measured frame was presented, for the decay of the miss margin.
     last_presented: Option<Duration>,
+    /// Number of measured frames.
+    frames: u64,
+    /// Number of measured frames that missed their VBlank.
+    missed: u64,
+    /// Number of frames queued for presentation, measured or not.
+    presented: u64,
+    /// Number of presented frames whose redraw did not start from the render delay.
+    unmeasured: u64,
+    /// Number of measured redraws that queued no frame, such as with nothing new to show.
+    not_presented: u64,
     /// The measured frame waiting to be presented.
     pending: Option<FrameDetails>,
+    /// Recent missed VBlanks, oldest first.
+    misses: VecDeque<MissDetails>,
+    /// How old the focused window's newest commit was at each recent presentation.
+    content_ages: VecDeque<Duration>,
+    /// Number of content ages recorded.
+    content_aged: u64,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -515,6 +538,10 @@ pub struct RenderTimes {
 pub struct FrameDetails {
     /// From the scheduled start of the redraw until the frame was queued.
     pub render_time: Duration,
+    /// How late the render delay timer fired, or `None` without a timer.
+    pub wake_late: Option<Duration>,
+    /// Whether a client buffer went to the primary plane without compositing.
+    pub direct_scanout: bool,
     /// From the scheduled start of the redraw until its target VBlank.
     pub available: Duration,
 }
@@ -710,6 +737,15 @@ impl Floor {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MissDetails {
+    /// Which miss this was, counting from 1 since niri started.
+    number: u64,
+    /// How much later than its target VBlank the frame was presented.
+    late_by: Duration,
+    frame: FrameDetails,
+}
+
 impl RenderTimes {
     const MAX_SAMPLES: usize = 256;
     /// The budget stays at least this, and at least this below a refresh.
@@ -720,6 +756,7 @@ impl RenderTimes {
     const MAX_MISS_MARGIN: Duration = Duration::from_millis(3);
     /// The extra margin above the floor halves in this time, whatever the refresh rate.
     const MISS_MARGIN_HALF_LIFE: Duration = Duration::from_secs(4);
+    const MAX_MISSES: usize = 16;
     /// Budget before any samples.
     pub const INITIAL: Duration = Duration::from_millis(3);
     /// With VRR, a frame presented later than its target by more than this missed it: the
@@ -732,6 +769,7 @@ impl RenderTimes {
             self.samples.pop_front();
         }
         self.samples.push_back(render_time);
+        self.frames += 1;
     }
 
     /// Keeps the details of the measured frame just queued.
@@ -750,14 +788,25 @@ impl RenderTimes {
         self.pending = None;
     }
 
-    /// Records whether a measured frame was presented at its target VBlank.
-    pub fn record_deadline(&mut self, missed: bool, now: Duration) {
+    /// Records whether a measured frame was presented at its target VBlank, and how much later.
+    pub fn record_deadline(&mut self, missed: bool, late_by: Duration, now: Duration) {
         let frame = self.pending.take();
         let elapsed = self
             .last_presented
             .replace(now)
             .map_or(Duration::ZERO, |last| now.saturating_sub(last));
         if missed {
+            self.missed += 1;
+            if let Some(frame) = frame {
+                if self.misses.len() == Self::MAX_MISSES {
+                    self.misses.pop_front();
+                }
+                self.misses.push_back(MissDetails {
+                    number: self.missed,
+                    late_by,
+                    frame,
+                });
+            }
             // Only frames which niri redrew at its own deadline say anything about niri's margin.
             // A frame redrawn at once because a client committed after the deadline was late
             // through no fault of niri's, and raising the margin for it would only move
@@ -795,6 +844,28 @@ impl RenderTimes {
         samples.get(samples.len() / 2).copied().unwrap_or_default()
     }
 
+    /// Records a frame queued for presentation, and whether its redraw was measured.
+    pub fn record_presented(&mut self, measured: bool) {
+        self.presented += 1;
+        if !measured {
+            self.unmeasured += 1;
+        }
+    }
+
+    /// Records a measured redraw that queued no frame.
+    pub fn record_not_presented(&mut self) {
+        self.not_presented += 1;
+    }
+
+    /// Records how old the focused window's content was when a frame was presented.
+    pub fn record_content_age(&mut self, age: Duration) {
+        if self.content_ages.len() == Self::MAX_SAMPLES {
+            self.content_ages.pop_front();
+        }
+        self.content_ages.push_back(age);
+        self.content_aged += 1;
+    }
+
     /// The slowest recent render time plus the miss margin, or `initial` before any samples.
     pub fn max_render_time(&self, initial: Duration, refresh_interval: Duration) -> Duration {
         let upper = refresh_interval.saturating_sub(Self::EDGE).max(Self::EDGE);
@@ -802,6 +873,64 @@ impl RenderTimes {
             return initial.min(upper);
         };
         (*slowest + self.miss_margin()).clamp(Self::EDGE, upper)
+    }
+}
+
+impl RenderTimes {
+    /// Statistics for `niri msg render-times`.
+    pub fn ipc(
+        &self,
+        max_render_time: MaxRenderTime,
+        frame_clock: &FrameClock,
+    ) -> niri_ipc::OutputRenderTimes {
+        let us = |d: Duration| d.as_micros() as u64;
+        let refresh_interval = frame_clock.refresh_interval();
+        let adaptive = max_render_time.is_adaptive();
+        let budget = if adaptive {
+            refresh_interval.map(|refresh| self.max_render_time(Self::INITIAL, refresh))
+        } else {
+            max_render_time.fixed()
+        };
+        niri_ipc::OutputRenderTimes {
+            adaptive,
+            refresh_interval_us: refresh_interval.map(us),
+            vrr: frame_clock.vrr(),
+            budget_us: budget.map(us),
+            miss_margin_us: us(self.miss_margin()),
+            floor_us: us(self.floor.value),
+            frames: self.frames,
+            missed: self.missed,
+            presented: self.presented,
+            unmeasured: self.unmeasured,
+            not_presented: self.not_presented,
+            content_aged: self.content_aged,
+            recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
+            misses: self
+                .misses
+                .iter()
+                .map(|miss| niri_ipc::RenderMiss {
+                    number: miss.number,
+                    late_by_us: us(miss.late_by),
+                    render_us: us(miss.frame.render_time),
+                    wake_late_us: miss.frame.wake_late.map(us),
+                    direct_scanout: miss.frame.direct_scanout,
+                })
+                .collect(),
+            recent_us: self.samples.iter().copied().map(us).collect(),
+        }
+    }
+}
+
+impl Niri {
+    pub fn ipc_render_times(&self) -> HashMap<String, niri_ipc::OutputRenderTimes> {
+        let max_render_time = self.config.borrow().debug.max_render_time;
+        self.output_state
+            .iter()
+            .map(|(output, state)| {
+                let times = state.render_times.ipc(max_render_time, &state.frame_clock);
+                (output.name(), times)
+            })
+            .collect()
     }
 }
 
@@ -2825,6 +2954,7 @@ impl Niri {
             mapped_layer_surfaces: HashMap::new(),
             root_surface: HashMap::new(),
             dmabuf_pre_commit_hook: HashMap::new(),
+            focused_commit: None,
             blocker_cleared_tx,
             blocker_cleared_rx,
             monitors_active: true,
@@ -3189,7 +3319,9 @@ impl Niri {
             frame_callback_sequence: 0,
             render_delay_timer: None,
             render_start: None,
+            render_wake_late: None,
             render_target: None,
+            latched_commit: None,
             steady_vblank: true,
             render_times: RenderTimes::default(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
@@ -6899,9 +7031,11 @@ mod render_times_tests {
     fn late_miss(times: &mut RenderTimes, at: Duration) {
         times.record_details(FrameDetails {
             render_time: ms(0.1),
+            wake_late: None,
+            direct_scanout: true,
             available: ms(0.1),
         });
-        times.record_deadline(true, at);
+        times.record_deadline(true, Duration::ZERO, at);
     }
 
     #[test]
@@ -6918,7 +7052,7 @@ mod render_times_tests {
         assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(4.));
 
         for second in 1..100 {
-            times.record_deadline(false, Duration::from_secs(second));
+            times.record_deadline(false, Duration::ZERO, Duration::from_secs(second));
         }
         assert_near(times.max_render_time(ms(3.), REFRESH), ms(2.));
     }
@@ -6938,13 +7072,15 @@ mod render_times_tests {
     fn miss(times: &mut RenderTimes, at: u64, spare: f64) {
         times.record_details(FrameDetails {
             render_time: ms(0.1),
+            wake_late: None,
+            direct_scanout: true,
             available: ms(0.1 + spare),
         });
-        times.record_deadline(true, secs(at));
+        times.record_deadline(true, ms(5.56), secs(at));
     }
 
     fn hit(times: &mut RenderTimes, at: u64) {
-        times.record_deadline(false, secs(at));
+        times.record_deadline(false, Duration::ZERO, secs(at));
     }
 
     #[test]
@@ -7032,9 +7168,11 @@ mod render_times_tests {
             times.record(ms(2.5));
             times.record_details(FrameDetails {
                 render_time: ms(2.5),
+                wake_late: None,
+                direct_scanout: false,
                 available: ms(4.5),
             });
-            times.record_deadline(true, secs(at));
+            times.record_deadline(true, ms(5.56), secs(at));
         }
         assert_near(times.floor.value, ms(1.));
         assert!(times.miss_extra > Duration::ZERO);
@@ -7044,9 +7182,11 @@ mod render_times_tests {
             times.record(ms(0.5));
             times.record_details(FrameDetails {
                 render_time: ms(0.5),
+                wake_late: None,
+                direct_scanout: false,
                 available: ms(2.5),
             });
-            times.record_deadline(true, secs(at));
+            times.record_deadline(true, ms(5.56), secs(at));
         }
         assert_near(times.floor.value, ms(2.1));
     }
@@ -7092,10 +7232,12 @@ mod render_times_tests {
                 self.times.record(render);
                 self.times.record_details(FrameDetails {
                     render_time: render,
+                    wake_late: None,
+                    direct_scanout: true,
                     available: budget,
                 });
                 self.now += refresh;
-                self.times.record_deadline(short || slip, self.now);
+                self.times.record_deadline(short || slip, refresh, self.now);
             }
             margin_misses
         }
@@ -7166,8 +7308,9 @@ mod render_times_tests {
         // A client committed after niri's deadline, and niri redrew at once: no frame details.
         let mut times = RenderTimes::default();
         times.record(ms(1.));
-        times.record_deadline(true, Duration::ZERO);
+        times.record_deadline(true, ms(5.56), Duration::ZERO);
         assert_eq!(times.miss_extra, Duration::ZERO);
+        assert_eq!(times.missed, 1);
     }
 
     #[test]
@@ -7177,7 +7320,7 @@ mod render_times_tests {
             late_miss(&mut times, Duration::ZERO);
             for frame in 1..=4 * hz {
                 let at = Duration::from_secs_f64(f64::from(frame) / f64::from(hz));
-                times.record_deadline(false, at);
+                times.record_deadline(false, Duration::ZERO, at);
             }
             times.miss_margin()
         };

@@ -109,6 +109,8 @@ pub enum Msg {
     OverviewState,
     /// List screencasts.
     Casts,
+    /// Print render time statistics every second until interrupted.
+    RenderTimes,
 }
 
 #[derive(Clone, Debug, clap::ValueEnum)]

@@ -455,6 +455,15 @@ async fn process(ctx: &ClientCtx, request: Request) -> Reply {
             let casts = state.casts.casts.values().cloned().collect();
             Response::Casts(casts)
         }
+        Request::RenderTimes => {
+            let (tx, rx) = async_channel::bounded(1);
+            ctx.event_loop.insert_idle(move |state| {
+                let _ = tx.send_blocking(state.niri.ipc_render_times());
+            });
+            let result = rx.recv().await;
+            let times = result.map_err(|_| String::from("error getting render times"))?;
+            Response::RenderTimes(times)
+        }
     };
 
     Ok(response)

@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::iter::Peekable;
 use std::path::Path;
@@ -8,7 +9,8 @@ use niri_config::OutputName;
 use niri_ipc::socket::Socket;
 use niri_ipc::{
     Action, Cast, CastKind, CastTarget, Event, KeyboardLayouts, LogicalOutput, Mode, Output,
-    OutputConfigChanged, Overview, Request, Response, Transform, Window, WindowLayout,
+    OutputConfigChanged, OutputRenderTimes, Overview, Request, Response, Transform, Window,
+    WindowLayout,
 };
 use serde_json::json;
 
@@ -49,6 +51,7 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
         Msg::RequestError => Request::ReturnError,
         Msg::OverviewState => Request::OverviewState,
         Msg::Casts => Request::Casts,
+        Msg::RenderTimes => Request::RenderTimes,
     };
 
     let mut socket = Socket::connect().context("error connecting to the niri socket")?;
@@ -550,9 +553,215 @@ pub fn handle_msg(mut msg: Msg, json: bool) -> anyhow::Result<()> {
                 println!();
             }
         }
+        Msg::RenderTimes => {
+            let Response::RenderTimes(times) = response else {
+                bail!("unexpected response: expected RenderTimes, got {response:?}");
+            };
+            watch_render_times(times, json)?;
+        }
     }
 
     Ok(())
+}
+
+/// Prints render time statistics every second, each over the frames since the previous print.
+///
+/// One aligned line per output, under a column header which repeats every
+/// `RENDER_TIMES_HEADER_EVERY` lines and after each missed VBlank's line.
+fn watch_render_times(
+    mut times: HashMap<String, OutputRenderTimes>,
+    json: bool,
+) -> anyhow::Result<()> {
+    const RENDER_TIMES_HEADER_EVERY: usize = 20;
+
+    let mut previous: HashMap<String, OutputRenderTimes> = HashMap::new();
+    let mut lines_since_header = None;
+    loop {
+        if json {
+            let line = serde_json::to_string(&times).context("error formatting response")?;
+            println!("{line}");
+        } else {
+            let mut names: Vec<_> = times.keys().cloned().collect();
+            names.sort();
+            let name_width = names
+                .iter()
+                .map(|name| render_times_label(name, &times[name]).len())
+                .max()
+                .unwrap_or(0);
+            for name in names {
+                let t = &times[&name];
+                let label = render_times_label(&name, t);
+                let (line, misses) =
+                    format_render_times(&label, name_width, t, previous.get(&name));
+
+                if lines_since_header.is_none_or(|lines| lines >= RENDER_TIMES_HEADER_EVERY) {
+                    println!("{}", render_times_header(name_width));
+                    lines_since_header = Some(0);
+                }
+                println!("{line}");
+                lines_since_header = lines_since_header.map(|lines| lines + 1);
+
+                for miss in &misses {
+                    println!("{miss}");
+                }
+                if !misses.is_empty() {
+                    // Show the header again, so that the columns stay identifiable.
+                    lines_since_header = None;
+                }
+
+                previous.insert(name, t.clone());
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let mut socket = Socket::connect().context("error connecting to the niri socket")?;
+        let reply = socket
+            .send(Request::RenderTimes)
+            .context("error communicating with niri")?;
+        let response =
+            reply.map_err(|err_msg| anyhow!(err_msg).context("niri returned an error"))?;
+        let Response::RenderTimes(next) = response else {
+            bail!("unexpected response: expected RenderTimes, got {response:?}");
+        };
+        times = next;
+    }
+}
+
+/// The two-line column header for `format_render_times`.
+fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
+    if t.vrr {
+        format!("{name} (VRR)")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn render_times_header(name_width: usize) -> String {
+    format!(
+        "{:name_width$} {:^27} | {:^13} | {:^17} | {:^27} |\n\
+         {:name_width$} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>5} {:>5} {:>5} | \
+         {:>6} {:>6} {:>6} {:>6} | missed/frames",
+        "",
+        "times in ms",
+        "render",
+        "frames per second",
+        "content age",
+        "",
+        "saved",
+        "budget",
+        "margin",
+        "floor",
+        "avg",
+        "max",
+        "shown",
+        "same",
+        "miss",
+        "min",
+        "avg",
+        "max",
+        "jump",
+    )
+}
+
+/// A time in milliseconds, right-aligned in 6 characters (`>99` above that), or `-` without one.
+fn fmt_render_ms(us: Option<u64>) -> String {
+    match us {
+        Some(us) if us >= 99_995 => format!("{:>6}", ">99"),
+        Some(us) => format!("{:>6.2}", us as f64 / 1000.),
+        None => format!("{:>6}", "-"),
+    }
+}
+
+/// Formats one second of render times: the aligned line for `render_times_header`, and a line
+/// for each VBlank missed since `prev`.
+fn format_render_times(
+    name: &str,
+    name_width: usize,
+    t: &OutputRenderTimes,
+    prev: Option<&OutputRenderTimes>,
+) -> (String, Vec<String>) {
+    let ms = |us: u64| us as f64 / 1000.;
+    // Stock niri composites right after the VBlank, a refresh before the next one.
+    let saved = fmt_render_ms(
+        t.refresh_interval_us
+            .zip(t.budget_us)
+            .map(|(refresh, budget)| refresh.saturating_sub(budget)),
+    );
+    let budget = format!("{saved} {}", fmt_render_ms(t.budget_us));
+    if !t.adaptive {
+        let line =
+            format!("{name:name_width$} {budget}  (max-render-time is fixed, nothing measured)");
+        return (line, Vec::new());
+    }
+
+    // Counts since the previous print, or since niri started on the first print.
+    let since =
+        |now: u64, then: fn(&OutputRenderTimes) -> u64| now.saturating_sub(prev.map_or(0, then));
+    let new_frames = since(t.frames, |p| p.frames);
+    let new_missed = since(t.missed, |p| p.missed);
+    let presented = since(t.presented, |p| p.presented);
+    let unmeasured = since(t.unmeasured, |p| p.unmeasured);
+    let not_presented = since(t.not_presented, |p| p.not_presented);
+
+    let window = &t.recent_us[t.recent_us.len().saturating_sub(new_frames as usize)..];
+    let render_avg = (!window.is_empty()).then(|| window.iter().sum::<u64>() / window.len() as u64);
+    let render_max = window.iter().max().copied();
+
+    let new_aged = since(t.content_aged, |p| p.content_aged) as usize;
+    let ages = &t.recent_content_age_us[t.recent_content_age_us.len().saturating_sub(new_aged)..];
+    let age_avg = (!ages.is_empty()).then(|| ages.iter().sum::<u64>() / ages.len() as u64);
+    let age_jump = (ages.len() >= 2).then(|| {
+        ages.windows(2)
+            .map(|pair| pair[0].abs_diff(pair[1]))
+            .max()
+            .unwrap_or(0)
+    });
+
+    let mut line = format!(
+        "{name:name_width$} {budget} {margin} {floor} | {render_avg} {render_max} | \
+         {presented:>5} {not_presented:>5} {new_missed:>5} | \
+         {age_min} {age_avg} {age_max} {age_jump} | {}/{}",
+        t.missed,
+        t.frames,
+        margin = fmt_render_ms(Some(t.miss_margin_us)),
+        floor = fmt_render_ms(Some(t.floor_us)),
+        render_avg = fmt_render_ms(render_avg),
+        render_max = fmt_render_ms(render_max),
+        age_min = fmt_render_ms(ages.iter().min().copied()),
+        age_avg = fmt_render_ms(age_avg),
+        age_max = fmt_render_ms(ages.iter().max().copied()),
+        age_jump = fmt_render_ms(age_jump),
+    );
+    if unmeasured > 0 {
+        // Frames composited without the render delay, such as the first one after idle.
+        line.push_str(&format!("   ({unmeasured} undelayed)"));
+    }
+
+    let last_printed = prev.map_or(0, |p| p.missed);
+    let misses = t
+        .misses
+        .iter()
+        .filter(|miss| miss.number > last_printed)
+        .map(|miss| {
+            let woke = match miss.wake_late_us {
+                Some(us) => format!("timer {:.2} late", ms(us)),
+                None => String::from("no timer"),
+            };
+            let kind = if miss.direct_scanout {
+                "direct scanout"
+            } else {
+                "composited"
+            };
+            format!(
+                "! {name} miss #{}: shown {:.2} late, render {:.2}, {woke}, {kind}",
+                miss.number,
+                ms(miss.late_by_us),
+                ms(miss.render_us),
+            )
+        })
+        .collect();
+
+    (line, misses)
 }
 
 fn print_output(output: Output) -> anyhow::Result<()> {
@@ -801,6 +1010,86 @@ mod tests {
     use insta::assert_snapshot;
 
     use super::*;
+
+    fn render_times(frames: u64, missed: u64) -> OutputRenderTimes {
+        OutputRenderTimes {
+            adaptive: true,
+            refresh_interval_us: Some(5556),
+            vrr: false,
+            budget_us: Some(970),
+            miss_margin_us: 810,
+            floor_us: 700,
+            frames,
+            missed,
+            presented: frames,
+            unmeasured: 0,
+            not_presented: 0,
+            misses: Vec::new(),
+            content_aged: frames,
+            recent_content_age_us: Vec::new(),
+            recent_us: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_format_render_times() {
+        let prev = render_times(1000, 2);
+        let mut t = render_times(1003, 3);
+        t.recent_us = vec![40, 50, 160];
+        t.recent_content_age_us = vec![2630, 4740, 3930];
+        t.misses = vec![niri_ipc::RenderMiss {
+            number: 3,
+            late_by_us: 5560,
+            render_us: 140,
+            wake_late_us: Some(0),
+            direct_scanout: true,
+        }];
+        let (line, misses) = format_render_times("HDMI-A-2", 8, &t, Some(&prev));
+
+        // Idle: nothing rendered, a content age of seconds, and a frame without the delay.
+        let mut idle = render_times(1004, 3);
+        idle.frames = 1003;
+        idle.recent_content_age_us = vec![2_305_430];
+        idle.unmeasured = 1;
+        let (idle_line, _) = format_render_times("HDMI-A-2", 8, &idle, Some(&t));
+
+        assert_snapshot!(
+            format!("{}\n{line}\n{}\n{idle_line}", render_times_header(8), misses.join("\n")),
+            @r"
+                         times in ms         |    render     | frames per second |         content age         |
+                  saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump | missed/frames
+        HDMI-A-2   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 | 3/1003
+        ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
+        HDMI-A-2   4.59   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - | 3/1003   (1 undelayed)
+        "
+        );
+    }
+
+    #[test]
+    fn test_format_render_times_vrr() {
+        let prev = render_times(1000, 2);
+        let mut t = render_times(1003, 3);
+        t.vrr = true;
+        t.recent_us = vec![40, 50, 160];
+        t.recent_content_age_us = vec![2630, 4740, 3930];
+        t.misses = vec![niri_ipc::RenderMiss {
+            number: 3,
+            late_by_us: 310,
+            render_us: 140,
+            wake_late_us: Some(0),
+            direct_scanout: true,
+        }];
+        let label = render_times_label("HDMI-A-2", &t);
+        let (line, misses) = format_render_times(&label, label.len(), &t, Some(&prev));
+
+        assert_snapshot!(
+            format!("{line}\n{}", misses.join("\n")),
+            @r"
+        HDMI-A-2 (VRR)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 | 3/1003
+        ! HDMI-A-2 (VRR) miss #3: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
+        "
+        );
+    }
 
     #[test]
     fn test_fmt_rounded() {
