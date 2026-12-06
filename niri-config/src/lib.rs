@@ -2890,7 +2890,9 @@ mod tests {
                 skip_cursor_only_updates_during_vrr: false,
                 disable_10bit_output: false,
                 nested_show_host_cursor: false,
-                max_render_time: None,
+                max_render_time: Ms(
+                    0.0,
+                ),
             },
             workspaces: [
                 Workspace {

@@ -65,7 +65,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::niri::{Niri, RedrawState, State};
+use crate::niri::{FrameDetails, Niri, RedrawState, RenderTimes, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
@@ -1751,6 +1751,40 @@ impl Tty {
                 .set_vrr(output_state.frame_clock.vrr(), refresh);
         }
 
+        if let Some(target) = output_state.render_target.take() {
+            if let (false, Some(refresh)) = (presentation_time.is_zero(), refresh_interval) {
+                // With VRR, a late frame does not miss its VBlank but delays it, and the display
+                // shows it as soon as the flip arrives.
+                let tolerance = if output_state.render_times.vrr_variable() {
+                    RenderTimes::vrr_late_tolerance(refresh)
+                } else {
+                    refresh / 2
+                };
+                let missed = presentation_time > target + tolerance;
+                let late_by = presentation_time.saturating_sub(target);
+                if output_state.steady_vblank {
+                    output_state
+                        .render_times
+                        .record_deadline(missed, late_by, presentation_time);
+                } else {
+                    output_state.render_times.skip_deadline();
+                }
+            }
+        }
+
+        // After a slower refresh with VRR, the display may take longer than a refresh to show the
+        // next frame (low framerate compensation, limits on refresh changes), whatever niri does.
+        output_state.steady_vblank = match (
+            output_state.frame_clock.vrr(),
+            refresh_interval,
+            output_state.frame_clock.last_presentation_time(),
+        ) {
+            (true, Some(refresh), Some(last)) if !presentation_time.is_zero() => {
+                presentation_time.saturating_sub(last) <= refresh * 3 / 2
+            }
+            _ => true,
+        };
+
         let time = if presentation_time.is_zero() {
             now
         } else {
@@ -1976,11 +2010,28 @@ impl Tty {
             flags
         };
 
+        // Measured frames wait for the GPU, so that their render time includes it.
+        let now = get_monotonic_time();
+        let render_start = niri
+            .output_state
+            .get_mut(output)
+            .and_then(|state| {
+                let refresh = state.frame_clock.refresh_interval().unwrap_or_default();
+                // A start older than a refresh is left from a redraw that did not happen, such as
+                // with monitors off or on another VT.
+                state
+                    .render_start
+                    .take()
+                    .filter(|start| now.saturating_sub(*start) < refresh)
+            })
+            .filter(|_| self.config.borrow().debug.max_render_time.is_adaptive());
+
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
         match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
+                    || render_start.is_some()
                     || self
                         .config
                         .borrow()
@@ -2031,6 +2082,15 @@ impl Tty {
                             surface.vblank_frame = vblank_frame;
 
                             output_state.render_times.record_flip(get_monotonic_time());
+                            if let Some(start) = render_start {
+                                let render_time = get_monotonic_time().saturating_sub(start);
+                                output_state.render_times.record(render_time);
+                                output_state.render_times.record_details(FrameDetails {
+                                    render_time,
+                                    available: target_presentation_time.saturating_sub(start),
+                                });
+                                output_state.render_target = Some(target_presentation_time);
+                            }
 
                             return RenderResult::Submitted;
                         }
