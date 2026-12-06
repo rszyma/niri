@@ -552,6 +552,8 @@ pub struct OutputState {
     ///    would occur, based on the last presentation time and output refresh interval. Sequence
     ///    is incremented in that timer, before attempting a redraw or sending frame callbacks.
     pub frame_callback_sequence: u32,
+    /// Timer that starts a redraw `max-render-time` before the next VBlank.
+    pub render_delay_timer: Option<RegistrationToken>,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -3346,6 +3348,7 @@ impl Niri {
             last_drm_sequence: None,
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
+            render_delay_timer: None,
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -3393,6 +3396,9 @@ impl Niri {
             RedrawState::WaitingForVBlank { .. } => (),
             RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
+        }
+        if let Some(token) = state.render_delay_timer {
+            self.event_loop.remove(token);
         }
 
         self.stop_casts_for_target(CastTarget::output(output));
@@ -5490,11 +5496,90 @@ impl Niri {
             }
         }
 
-        if output_state.unfinished_animations_remain {
-            self.queue_redraw(&output);
-        } else {
-            let monitors_active = self.monitors_active && backend.is_active();
-            self.send_frame_callbacks(&output, monitors_active);
+        let needs_redraw = output_state.unfinished_animations_remain;
+        // With VRR, no VBlank happened here: the display waits for the next frame, so a render
+        // delay would only hold it back.
+        let vblank = output_state
+            .frame_clock
+            .refresh_interval()
+            .filter(|_| !output_state.frame_clock.vrr())
+            .map(|refresh| {
+                output_state
+                    .frame_clock
+                    .next_presentation_time()
+                    .saturating_sub(refresh)
+            })
+            .unwrap_or_default();
+        let monitors_active = self.monitors_active && backend.is_active();
+        self.schedule_after_vblank(&output, vblank, needs_redraw, monitors_active);
+    }
+
+    /// After a VBlank, real or estimated: redraws now, or with a render delay when the timer fires.
+    pub fn schedule_after_vblank(
+        &mut self,
+        output: &Output,
+        presentation_time: Duration,
+        needs_redraw: bool,
+        monitors_active: bool,
+    ) {
+        let max_render_time = self
+            .config
+            .borrow()
+            .debug
+            .max_render_time
+            .map(|ms| ms.0)
+            .filter(|ms| *ms > 0.)
+            .map(|ms| Duration::from_secs_f64(ms / 1000.));
+        let output_state = self.output_state.get_mut(output).unwrap();
+        // Nothing renders while the monitors are inactive, so there is no redraw to delay.
+        let delay = monitors_active
+            .then(|| render_delay(max_render_time, output_state, presentation_time))
+            .flatten();
+        match delay {
+            // Also without a redraw to do: then a client commit during the delay waits for the
+            // timer, instead of redrawing at once and showing a frame almost a refresh old.
+            Some(delay) => {
+                self.queue_delayed_redraw(output, delay, needs_redraw);
+                if !needs_redraw {
+                    self.send_frame_callbacks(output, monitors_active);
+                }
+            }
+            None if needs_redraw => self.queue_redraw(output),
+            None => self.send_frame_callbacks(output, monitors_active),
+        }
+    }
+
+    fn queue_delayed_redraw(&mut self, output: &Output, delay: Duration, redraw_needed: bool) {
+        let output_state = self.output_state.get_mut(output).unwrap();
+        if let Some(token) = output_state.render_delay_timer.take() {
+            self.event_loop.remove(token);
+        }
+        // WaitingForVBlank holds back queued redraws until the timer fires.
+        output_state.redraw_state = RedrawState::WaitingForVBlank { redraw_needed };
+
+        let timer_output = output.clone();
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_duration(delay), move |_, _, data| {
+                data.niri.on_render_delay_timer(&timer_output);
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        output_state.render_delay_timer = Some(token);
+    }
+
+    fn on_render_delay_timer(&mut self, output: &Output) {
+        let Some(output_state) = self.output_state.get_mut(output) else {
+            return;
+        };
+        output_state.render_delay_timer = None;
+        let RedrawState::WaitingForVBlank { redraw_needed } = output_state.redraw_state else {
+            self.queue_redraw(output);
+            return;
+        };
+        output_state.redraw_state = RedrawState::Idle;
+        if redraw_needed {
+            self.queue_redraw(output);
         }
     }
 
@@ -7976,6 +8061,27 @@ fn scale_relocate_crop<E: Element>(
     let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
     let elem = RelocateRenderElement::from_element(elem, ws_geo.loc, Relocate::Relative);
     CropRenderElement::from_element(elem, output_scale, ws_geo)
+}
+
+/// How long to wait after a VBlank before redrawing, so that the redraw starts
+/// `max_render_time` before the next VBlank and takes the newest client buffers.
+///
+/// With VRR, the next VBlank comes a refresh of the fastest rate after this one at the earliest,
+/// so the delay costs nothing. A redraw that runs late delays that VBlank instead of missing it,
+/// and the later VBlanks follow from there.
+fn render_delay(
+    max_render_time: Option<Duration>,
+    output_state: &OutputState,
+    presentation_time: Duration,
+) -> Option<Duration> {
+    let max_render_time = max_render_time?;
+    if presentation_time.is_zero() {
+        return None;
+    }
+    let refresh_interval = output_state.frame_clock.refresh_interval()?;
+    let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time)?;
+    let delay = deadline.checked_sub(get_monotonic_time())?;
+    (!delay.is_zero()).then_some(delay)
 }
 
 niri_render_elements! {

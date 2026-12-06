@@ -1833,17 +1833,16 @@ impl Tty {
 
         output_state.frame_clock.presented(presentation_time);
 
-        if redraw_needed || output_state.unfinished_animations_remain {
+        let needs_redraw = redraw_needed || output_state.unfinished_animations_remain;
+        if needs_redraw {
             let vblank_frame = tracy_client::Client::running()
                 .unwrap()
                 .non_continuous_frame(surface.vblank_frame_name);
             surface.vblank_frame = Some(vblank_frame);
-
-            niri.queue_redraw(&output);
-        } else {
-            let monitors_active = niri.monitors_active && self.is_active();
-            niri.send_frame_callbacks(&output, monitors_active);
         }
+
+        let monitors_active = niri.monitors_active && self.is_active();
+        niri.schedule_after_vblank(&output, presentation_time, needs_redraw, monitors_active);
     }
 
     pub fn seat_name(&self) -> String {

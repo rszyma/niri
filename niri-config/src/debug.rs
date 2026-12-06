@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::utils::{Flag, MergeWith};
+use crate::utils::{Flag, FloatOrInt, MergeWith};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Debug {
@@ -27,6 +27,7 @@ pub struct Debug {
     pub skip_cursor_only_updates_during_vrr: bool,
     pub disable_10bit_output: bool,
     pub nested_show_host_cursor: bool,
+    pub max_render_time: Option<FloatOrInt<0, 1000>>,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -77,6 +78,8 @@ pub struct DebugPart {
     pub disable_10bit_output: Option<Flag>,
     #[knuffel(child)]
     pub nested_show_host_cursor: Option<Flag>,
+    #[knuffel(child, unwrap(argument))]
+    pub max_render_time: Option<FloatOrInt<0, 1000>>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -105,7 +108,12 @@ impl MergeWith<DebugPart> for Debug {
             nested_show_host_cursor,
         );
 
-        merge_clone_opt!((self, part), preview_render, render_drm_device);
+        merge_clone_opt!(
+            (self, part),
+            preview_render,
+            render_drm_device,
+            max_render_time
+        );
 
         self.ignored_drm_devices
             .extend(part.ignored_drm_devices.iter().cloned());
