@@ -1721,6 +1721,15 @@ impl Tty {
             }
         }
 
+        if let (false, Some(last)) = (
+            presentation_time.is_zero(),
+            output_state.frame_clock.last_presentation_time(),
+        ) {
+            output_state
+                .render_times
+                .record_vblank_gap(presentation_time.saturating_sub(last));
+        }
+
         // After a slower refresh with VRR, the display may take longer than a refresh to show the
         // next frame (low framerate compensation, limits on refresh changes), whatever niri does.
         output_state.steady_vblank = match (
@@ -1996,7 +2005,7 @@ impl Tty {
                     .filter(|start| now.saturating_sub(*start) < refresh);
                 (start, state.render_wake_late.take())
             })
-            .filter(|_| self.config.borrow().debug.max_render_time.is_adaptive())
+            .filter(|_| self.config.borrow().debug.max_render_time.is_on())
             .unwrap_or_default();
 
         // Hand them over to the DRM.
@@ -3073,7 +3082,7 @@ fn schedule_after_vblank(
         None if needs_redraw => {
             // Without a VBlank time, as after an estimated VBlank with VRR, there is no deadline
             // to measure against.
-            if max_render_time.is_adaptive() && !presentation_time.is_zero() {
+            if max_render_time.is_on() && !presentation_time.is_zero() {
                 output_state.render_start = Some(get_monotonic_time());
             }
             niri.queue_redraw(&output);
@@ -3118,7 +3127,7 @@ fn on_render_delay_timer(niri: &mut Niri, output: &Output, deadline: Duration) {
     if !redraw_needed {
         return;
     }
-    if niri.config.borrow().debug.max_render_time.is_adaptive() {
+    if niri.config.borrow().debug.max_render_time.is_on() {
         // From the time the timer should have fired, so that a late wakeup counts as render time.
         let now = get_monotonic_time();
         output_state.render_start = Some(now.min(deadline));

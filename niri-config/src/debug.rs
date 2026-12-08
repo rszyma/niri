@@ -133,6 +133,11 @@ impl MaxRenderTime {
         self == Self::Adaptive
     }
 
+    /// Whether niri delays the redraw, so that render times are measured against the VBlank.
+    pub fn is_on(self) -> bool {
+        self.is_adaptive() || self.fixed().is_some()
+    }
+
     /// The fixed max render time, or `None` when adaptive or off.
     pub fn fixed(self) -> Option<Duration> {
         match self {

@@ -638,14 +638,15 @@ fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
 
 fn render_times_header(name_width: usize) -> String {
     format!(
-        "{:name_width$} {:^27} | {:^13} | {:^17} | {:^27} |\n\
+        "{:name_width$} {:^27} | {:^13} | {:^17} | {:^27} | {:^20} |\n\
          {:name_width$} {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} | {:>5} {:>5} {:>5} | \
-         {:>6} {:>6} {:>6} {:>6} | missed/frames",
+         {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | missed/frames",
         "",
         "times in ms",
         "render",
         "frames per second",
         "content age",
+        "refresh, gaps in ms",
         "",
         "saved",
         "budget",
@@ -660,6 +661,9 @@ fn render_times_header(name_width: usize) -> String {
         "avg",
         "max",
         "jump",
+        "Hz",
+        "min",
+        "max",
     )
 }
 
@@ -688,9 +692,8 @@ fn format_render_times(
             .map(|(refresh, budget)| refresh.saturating_sub(budget)),
     );
     let budget = format!("{saved} {}", fmt_render_ms(t.budget_us));
-    if !t.adaptive {
-        let line =
-            format!("{name:name_width$} {budget}  (max-render-time is fixed, nothing measured)");
+    if t.budget_us.is_none() {
+        let line = format!("{name:name_width$} {budget}  (max-render-time is 0, nothing measured)");
         return (line, Vec::new());
     }
 
@@ -717,20 +720,38 @@ fn format_render_times(
             .unwrap_or(0)
     });
 
+    // Gaps of over 2.5 refreshes come from idling, not from the display.
+    let new_gaps = since(t.vblank_gapped, |p| p.vblank_gapped) as usize;
+    let gaps: Vec<u64> = t.recent_vblank_gap_us
+        [t.recent_vblank_gap_us.len().saturating_sub(new_gaps)..]
+        .iter()
+        .copied()
+        .filter(|gap| {
+            t.refresh_interval_us
+                .is_none_or(|refresh| *gap <= refresh * 5 / 2)
+        })
+        .collect();
+    let hz = match gaps.iter().sum::<u64>() / gaps.len().max(1) as u64 {
+        0 => format!("{:>6}", "-"),
+        avg => format!("{:>6.1}", 1_000_000. / avg as f64),
+    };
+
     let mut line = format!(
         "{name:name_width$} {budget} {margin} {floor} | {render_avg} {render_max} | \
          {presented:>5} {not_presented:>5} {new_missed:>5} | \
-         {age_min} {age_avg} {age_max} {age_jump} | {}/{}",
+         {age_min} {age_avg} {age_max} {age_jump} | {hz} {gap_min} {gap_max} | {}/{}",
         t.missed,
         t.frames,
-        margin = fmt_render_ms(Some(t.miss_margin_us)),
-        floor = fmt_render_ms(Some(t.floor_us)),
+        margin = fmt_render_ms(t.adaptive.then_some(t.miss_margin_us)),
+        floor = fmt_render_ms(t.adaptive.then_some(t.floor_us)),
         render_avg = fmt_render_ms(render_avg),
         render_max = fmt_render_ms(render_max),
         age_min = fmt_render_ms(ages.iter().min().copied()),
         age_avg = fmt_render_ms(age_avg),
         age_max = fmt_render_ms(ages.iter().max().copied()),
         age_jump = fmt_render_ms(age_jump),
+        gap_min = fmt_render_ms(gaps.iter().min().copied()),
+        gap_max = fmt_render_ms(gaps.iter().max().copied()),
     );
     if unmeasured > 0 {
         // Frames composited without the render delay, such as the first one after idle.
@@ -1027,6 +1048,8 @@ mod tests {
             misses: Vec::new(),
             content_aged: frames,
             recent_content_age_us: Vec::new(),
+            vblank_gapped: frames,
+            recent_vblank_gap_us: Vec::new(),
             recent_us: Vec::new(),
         }
     }
@@ -1037,6 +1060,8 @@ mod tests {
         let mut t = render_times(1003, 3);
         t.recent_us = vec![40, 50, 160];
         t.recent_content_age_us = vec![2630, 4740, 3930];
+        // The last gap is from idling, so it is left out.
+        t.recent_vblank_gap_us = vec![5560, 11_120, 250_000];
         t.misses = vec![niri_ipc::RenderMiss {
             number: 3,
             late_by_us: 5560,
@@ -1056,11 +1081,11 @@ mod tests {
         assert_snapshot!(
             format!("{}\n{line}\n{}\n{idle_line}", render_times_header(8), misses.join("\n")),
             @r"
-                         times in ms         |    render     | frames per second |         content age         |
-                  saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump | missed/frames
-        HDMI-A-2   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 | 3/1003
+                         times in ms         |    render     | frames per second |         content age         | refresh, gaps in ms  |
+                  saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    min    max | missed/frames
+        HDMI-A-2   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9   5.56  11.12 | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
-        HDMI-A-2   4.59   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - | 3/1003   (1 undelayed)
+        HDMI-A-2   4.59   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - |      -      -      - | 3/1003   (1 undelayed)
         "
         );
     }
@@ -1085,7 +1110,7 @@ mod tests {
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 | 3/1003
+        HDMI-A-2 (VRR)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
         ! HDMI-A-2 (VRR) miss #3: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
         "
         );

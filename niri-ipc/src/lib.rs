@@ -177,7 +177,7 @@ pub enum Response {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 pub struct OutputRenderTimes {
-    /// Whether `max-render-time` is `"adaptive"`, so that niri measures render times.
+    /// Whether `max-render-time` is `"adaptive"`, so that niri learns the margin.
     pub adaptive: bool,
     /// Refresh interval, in microseconds.
     pub refresh_interval_us: Option<u64>,
@@ -206,6 +206,10 @@ pub struct OutputRenderTimes {
     /// How old the focused window's newest commit was at recent presentations, in microseconds,
     /// oldest first.
     pub recent_content_age_us: Vec<u64>,
+    /// Number of gaps between presented frames since niri started.
+    pub vblank_gapped: u64,
+    /// Time between consecutive presented frames, in microseconds, oldest first.
+    pub recent_vblank_gap_us: Vec<u64>,
     /// Most recent render times in microseconds, oldest first.
     pub recent_us: Vec<u64>,
 }

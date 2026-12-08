@@ -531,6 +531,10 @@ pub struct RenderTimes {
     content_ages: VecDeque<Duration>,
     /// Number of content ages recorded.
     content_aged: u64,
+    /// Time between consecutive presented frames.
+    vblank_gaps: VecDeque<Duration>,
+    /// Number of VBlank gaps recorded.
+    vblank_gapped: u64,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -866,6 +870,14 @@ impl RenderTimes {
         self.content_aged += 1;
     }
 
+    pub fn record_vblank_gap(&mut self, gap: Duration) {
+        if self.vblank_gaps.len() == Self::MAX_SAMPLES {
+            self.vblank_gaps.pop_front();
+        }
+        self.vblank_gaps.push_back(gap);
+        self.vblank_gapped += 1;
+    }
+
     /// The slowest recent render time plus the miss margin, or `initial` before any samples.
     pub fn max_render_time(&self, initial: Duration, refresh_interval: Duration) -> Duration {
         let upper = refresh_interval.saturating_sub(Self::EDGE).max(Self::EDGE);
@@ -905,6 +917,8 @@ impl RenderTimes {
             not_presented: self.not_presented,
             content_aged: self.content_aged,
             recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
+            vblank_gapped: self.vblank_gapped,
+            recent_vblank_gap_us: self.vblank_gaps.iter().copied().map(us).collect(),
             misses: self
                 .misses
                 .iter()
