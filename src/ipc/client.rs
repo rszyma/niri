@@ -596,6 +596,10 @@ fn watch_render_times(
             }
             for name in names {
                 let t = &times[&name];
+                if let Some(note) = render_times_note(&name, t, previous.get(&name)) {
+                    println!("{note}");
+                    lines_since_header = None;
+                }
                 let label = render_times_label(&name, t);
                 let (line, misses) =
                     format_render_times(&label, name_width, t, previous.get(&name));
@@ -638,11 +642,37 @@ fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
     if t.vrr_fixed {
         format!("{name} (VRR fixed)")
     } else if t.vrr {
-        let slack = t.vrr_slack_us.unwrap_or(0) as f64 / 1000.;
-        format!("{name} (VRR, slack {slack:.2})")
+        format!("{name} (VRR)")
     } else {
         name.to_owned()
     }
+}
+
+/// A line explaining the VRR state of an output, when it changed since `prev`.
+fn render_times_note(
+    name: &str,
+    t: &OutputRenderTimes,
+    prev: Option<&OutputRenderTimes>,
+) -> Option<String> {
+    let state = |t: &OutputRenderTimes| (t.vrr, t.vrr_fixed, t.vrr_slack_us);
+    if prev.is_some_and(|prev| state(prev) == state(t)) {
+        return None;
+    }
+    let note = if t.vrr_fixed {
+        String::from(
+            "the driver fixed the refresh rate despite VRR, so late frames miss a whole refresh; \
+             niri composites right after the VBlank until frames come at the full rate again",
+        )
+    } else if t.vrr {
+        let slack = t.vrr_slack_us.unwrap_or(0) as f64 / 1000.;
+        format!(
+            "VRR, the display waits up to {slack:.2} ms for a late frame; \
+             later ones cost a whole refresh"
+        )
+    } else {
+        String::from("no VRR, late frames miss a whole refresh")
+    };
+    Some(format!("* {name}: {note}"))
 }
 
 fn render_times_header(name_width: usize) -> String {
@@ -1153,9 +1183,33 @@ mod tests {
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR, slack 15.27)      -   0.97   0.81   0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
-        ! HDMI-A-2 (VRR, slack 15.27) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
-        ! HDMI-A-2 (VRR, slack 15.27) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
+        HDMI-A-2 (VRR)      -   0.97   0.81   0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
+        ! HDMI-A-2 (VRR) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
+        ! HDMI-A-2 (VRR) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
+        "
+        );
+    }
+
+    #[test]
+    fn test_render_times_note() {
+        let mut t = render_times(1000, 0);
+        t.vrr = true;
+        t.vrr_slack_us = Some(4170);
+        let mut fixed = t.clone();
+        fixed.vrr_fixed = true;
+
+        assert_snapshot!(
+            [
+                render_times_note("HDMI-A-2", &t, None),
+                render_times_note("HDMI-A-2", &t, Some(&t)),
+                render_times_note("HDMI-A-2", &fixed, Some(&t)),
+            ]
+            .map(|note| note.unwrap_or_else(|| String::from("-")))
+            .join("\n"),
+            @r"
+        * HDMI-A-2: VRR, the display waits up to 4.17 ms for a late frame; later ones cost a whole refresh
+        -
+        * HDMI-A-2: the driver fixed the refresh rate despite VRR, so late frames miss a whole refresh; niri composites right after the VBlank until frames come at the full rate again
         "
         );
     }
