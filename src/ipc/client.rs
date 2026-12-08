@@ -576,6 +576,8 @@ fn watch_render_times(
 
     let mut previous: HashMap<String, OutputRenderTimes> = HashMap::new();
     let mut lines_since_header = None;
+    // Labels change with the VRR state, so the width only grows to keep the columns aligned.
+    let mut name_width = 0;
     loop {
         if json {
             let line = serde_json::to_string(&times).context("error formatting response")?;
@@ -583,11 +585,15 @@ fn watch_render_times(
         } else {
             let mut names: Vec<_> = times.keys().cloned().collect();
             names.sort();
-            let name_width = names
+            let widest = names
                 .iter()
                 .map(|name| render_times_label(name, &times[name]).len())
                 .max()
                 .unwrap_or(0);
+            if widest > name_width {
+                name_width = widest;
+                lines_since_header = None;
+            }
             for name in names {
                 let t = &times[&name];
                 let label = render_times_label(&name, t);
