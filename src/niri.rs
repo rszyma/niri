@@ -832,6 +832,11 @@ impl RenderTimes {
         self.vrr && !self.vrr_fixed
     }
 
+    /// Whether the driver fixed the refresh rate despite VRR.
+    pub fn vrr_fixed(&self) -> bool {
+        self.vrr && self.vrr_fixed
+    }
+
     fn update_floor_vrr(&mut self) {
         self.floor
             .set_vrr(self.vrr_variable() && self.vrr_slack() >= Self::VRR_MIN_SLACK);

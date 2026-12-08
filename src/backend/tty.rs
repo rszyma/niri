@@ -3061,7 +3061,10 @@ fn render_delay(
     output_state: &OutputState,
     presentation_time: Duration,
 ) -> Option<Duration> {
-    if presentation_time.is_zero() {
+    // With the refresh rate fixed by the driver, a late redraw misses its VBlank, and at the
+    // half rate that follows, the driver keeps the refresh rate fixed. Without the delay, frames
+    // come at the full rate, so the driver goes back to VRR.
+    if presentation_time.is_zero() || output_state.render_times.vrr_fixed() {
         return None;
     }
     let refresh_interval = output_state.frame_clock.refresh_interval()?;
@@ -3097,7 +3100,10 @@ fn schedule_after_vblank(
         None if needs_redraw => {
             // Without a VBlank time, as after an estimated VBlank with VRR, there is no deadline
             // to measure against.
-            if max_render_time.is_on() && !presentation_time.is_zero() {
+            if max_render_time.is_on()
+                && !presentation_time.is_zero()
+                && !output_state.render_times.vrr_fixed()
+            {
                 output_state.render_start = Some(get_monotonic_time());
             }
             niri.queue_redraw(&output);
