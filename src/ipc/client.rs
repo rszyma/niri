@@ -688,21 +688,31 @@ fn format_render_times(
     prev: Option<&OutputRenderTimes>,
 ) -> (String, Vec<String>) {
     let ms = |us: u64| us as f64 / 1000.;
-    // Stock niri composites right after the VBlank, a refresh before the next one.
-    let saved = fmt_render_ms(
-        t.refresh_interval_us
-            .zip(t.budget_us)
-            .map(|(refresh, budget)| refresh.saturating_sub(budget)),
-    );
-    let budget = format!("{saved} {}", fmt_render_ms(t.budget_us));
     if t.budget_us.is_none() {
-        let line = format!("{name:name_width$} {budget}  (max-render-time is 0, nothing measured)");
+        let line = format!(
+            "{name:name_width$} {:>6} {}  (max-render-time is 0, nothing measured)",
+            "-",
+            fmt_render_ms(None),
+        );
         return (line, Vec::new());
     }
 
     // Counts since the previous print, or since niri started on the first print.
     let since =
         |now: u64, then: fn(&OutputRenderTimes) -> u64| now.saturating_sub(prev.map_or(0, then));
+
+    // Stock niri composites right after the VBlank, a refresh before the frame is shown.
+    // Late frames that delayed their VBlank or missed it save that much less.
+    let new_lags = since(t.shown_lagged, |p| p.shown_lagged) as usize;
+    let lags = &t.recent_shown_lag_us[t.recent_shown_lag_us.len().saturating_sub(new_lags)..];
+    let saved = match (t.refresh_interval_us, lags.is_empty()) {
+        (Some(refresh), false) => {
+            let lag = lags.iter().sum::<u64>() / lags.len() as u64;
+            format!("{:>6.2}", (refresh as f64 - lag as f64) / 1000.)
+        }
+        _ => format!("{:>6}", "-"),
+    };
+    let budget = format!("{saved} {}", fmt_render_ms(t.budget_us));
     let new_frames = since(t.frames, |p| p.frames);
     let new_missed = since(t.missed, |p| p.missed);
     let presented = since(t.presented, |p| p.presented);
@@ -1060,6 +1070,8 @@ mod tests {
             recent_content_age_us: Vec::new(),
             vblank_gapped: frames,
             recent_vblank_gap_us: Vec::new(),
+            shown_lagged: frames,
+            recent_shown_lag_us: Vec::new(),
             recent_us: Vec::new(),
         }
     }
@@ -1072,6 +1084,8 @@ mod tests {
         t.recent_content_age_us = vec![2630, 4740, 3930];
         // The last gap is from idling, so it is left out.
         t.recent_vblank_gap_us = vec![5560, 11_120, 250_000];
+        // The last frame missed its VBlank, so it saved a refresh less.
+        t.recent_shown_lag_us = vec![1000, 1000, 6560];
         t.misses = vec![niri_ipc::RenderMiss {
             number: 3,
             late_by_us: 5560,
@@ -1094,9 +1108,9 @@ mod tests {
             @r"
                          times in ms         |    render     | frames per second |         content age         | refresh, gaps in ms  |
                   saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    min    max | missed/frames
-        HDMI-A-2   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9   5.56  11.12 | 3/1003
+        HDMI-A-2   2.70   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9   5.56  11.12 | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
-        HDMI-A-2   4.59   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - |      -      -      - | 3/1003   (1 undelayed)
+        HDMI-A-2      -   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - |      -      -      - | 3/1003   (1 undelayed)
         "
         );
     }
@@ -1133,7 +1147,7 @@ mod tests {
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR, slack 15.27)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
+        HDMI-A-2 (VRR, slack 15.27)      -   0.97   0.81   0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
         ! HDMI-A-2 (VRR, slack 15.27) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
         ! HDMI-A-2 (VRR, slack 15.27) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
         "

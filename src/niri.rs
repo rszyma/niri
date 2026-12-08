@@ -535,6 +535,10 @@ pub struct RenderTimes {
     vblank_gaps: VecDeque<Duration>,
     /// Number of VBlank gaps recorded.
     vblank_gapped: u64,
+    /// From the scheduled start of measured redraws until their frame was shown.
+    shown_lags: VecDeque<Duration>,
+    /// Number of shown lags recorded.
+    shown_lagged: u64,
     vrr: bool,
     refresh_interval: Duration,
     /// With VRR, the longest the display waits for a frame, from the EDID range limits.
@@ -885,6 +889,13 @@ impl RenderTimes {
     /// Records whether a measured frame was presented at its target VBlank, and how much later.
     pub fn record_deadline(&mut self, missed: bool, late_by: Duration, now: Duration) {
         let frame = self.pending.take();
+        if let Some(frame) = frame {
+            if self.shown_lags.len() == Self::MAX_SAMPLES {
+                self.shown_lags.pop_front();
+            }
+            self.shown_lags.push_back(frame.available + late_by);
+            self.shown_lagged += 1;
+        }
         let elapsed = self
             .last_presented
             .replace(now)
@@ -1022,6 +1033,8 @@ impl RenderTimes {
             content_aged: self.content_aged,
             recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
             vblank_gapped: self.vblank_gapped,
+            shown_lagged: self.shown_lagged,
+            recent_shown_lag_us: self.shown_lags.iter().copied().map(us).collect(),
             recent_vblank_gap_us: self.vblank_gaps.iter().copied().map(us).collect(),
             misses: self
                 .misses

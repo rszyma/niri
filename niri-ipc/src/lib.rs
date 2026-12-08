@@ -210,6 +210,11 @@ pub struct OutputRenderTimes {
     /// How old the focused window's newest commit was at recent presentations, in microseconds,
     /// oldest first.
     pub recent_content_age_us: Vec<u64>,
+    /// Number of measured frames shown since niri started.
+    pub shown_lagged: u64,
+    /// From the scheduled start of recent measured redraws until their frame was shown, in
+    /// microseconds, oldest first.
+    pub recent_shown_lag_us: Vec<u64>,
     /// Number of gaps between presented frames since niri started.
     pub vblank_gapped: u64,
     /// Time between consecutive presented frames, in microseconds, oldest first.
