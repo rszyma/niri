@@ -630,7 +630,8 @@ fn watch_render_times(
 /// The two-line column header for `format_render_times`.
 fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
     if t.vrr {
-        format!("{name} (VRR)")
+        let slack = t.vrr_slack_us.unwrap_or(0) as f64 / 1000.;
+        format!("{name} (VRR, slack {slack:.2})")
     } else {
         name.to_owned()
     }
@@ -773,8 +774,13 @@ fn format_render_times(
             } else {
                 "composited"
             };
+            let repeated = if miss.repeated {
+                ", refresh repeated"
+            } else {
+                ""
+            };
             format!(
-                "! {name} miss #{}: shown {:.2} late, render {:.2}, {woke}, {kind}",
+                "! {name} miss #{}: shown {:.2} late, render {:.2}, {woke}, {kind}{repeated}",
                 miss.number,
                 ms(miss.late_by_us),
                 ms(miss.render_us),
@@ -1037,6 +1043,7 @@ mod tests {
             adaptive: true,
             refresh_interval_us: Some(5556),
             vrr: false,
+            vrr_slack_us: None,
             budget_us: Some(970),
             miss_margin_us: 810,
             floor_us: 700,
@@ -1065,6 +1072,7 @@ mod tests {
         t.misses = vec![niri_ipc::RenderMiss {
             number: 3,
             late_by_us: 5560,
+            repeated: false,
             render_us: 140,
             wake_late_us: Some(0),
             direct_scanout: true,
@@ -1092,26 +1100,39 @@ mod tests {
 
     #[test]
     fn test_format_render_times_vrr() {
-        let prev = render_times(1000, 2);
+        let prev = render_times(1000, 1);
         let mut t = render_times(1003, 3);
         t.vrr = true;
+        t.vrr_slack_us = Some(15_270);
         t.recent_us = vec![40, 50, 160];
         t.recent_content_age_us = vec![2630, 4740, 3930];
-        t.misses = vec![niri_ipc::RenderMiss {
-            number: 3,
-            late_by_us: 310,
-            render_us: 140,
-            wake_late_us: Some(0),
-            direct_scanout: true,
-        }];
+        t.misses = vec![
+            niri_ipc::RenderMiss {
+                number: 2,
+                late_by_us: 310,
+                repeated: false,
+                render_us: 140,
+                wake_late_us: Some(0),
+                direct_scanout: true,
+            },
+            niri_ipc::RenderMiss {
+                number: 3,
+                late_by_us: 20_830,
+                repeated: true,
+                render_us: 140,
+                wake_late_us: Some(0),
+                direct_scanout: false,
+            },
+        ];
         let label = render_times_label("HDMI-A-2", &t);
         let (line, misses) = format_render_times(&label, label.len(), &t, Some(&prev));
 
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
-        ! HDMI-A-2 (VRR) miss #3: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
+        HDMI-A-2 (VRR, slack 15.27)   4.59   0.97   0.81   0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
+        ! HDMI-A-2 (VRR, slack 15.27) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
+        ! HDMI-A-2 (VRR, slack 15.27) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
         "
         );
     }

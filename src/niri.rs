@@ -535,6 +535,12 @@ pub struct RenderTimes {
     vblank_gaps: VecDeque<Duration>,
     /// Number of VBlank gaps recorded.
     vblank_gapped: u64,
+    vrr: bool,
+    refresh_interval: Duration,
+    /// With VRR, the longest the display waits for a frame, from the EDID range limits.
+    vrr_max_period: Option<Duration>,
+    /// With VRR, the latest a frame was shown without the display repeating a refresh.
+    vrr_seen_slack: Duration,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -747,6 +753,8 @@ struct MissDetails {
     number: u64,
     /// How much later than its target VBlank the frame was presented.
     late_by: Duration,
+    /// Whether the display repeated a refresh with VRR, instead of waiting for the frame.
+    repeated: bool,
     frame: FrameDetails,
 }
 
@@ -766,6 +774,8 @@ impl RenderTimes {
     /// With VRR, a frame presented later than its target by more than this missed it: the
     /// display waited for the flip. Below it, the delay is within the noise of VBlank timestamps.
     pub const VRR_LATE_TOLERANCE: Duration = Duration::from_micros(250);
+    /// With less VRR slack than this, misses are as costly as without VRR.
+    const VRR_MIN_SLACK: Duration = Duration::from_millis(2);
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
@@ -781,10 +791,31 @@ impl RenderTimes {
         self.pending = Some(frame);
     }
 
-    /// Makes misses cheaper with VRR: they raise the margin less, and the floor probes lower
-    /// sooner.
-    pub fn set_vrr(&mut self, vrr: bool) {
-        self.floor.set_vrr(vrr);
+    /// Makes misses cheaper with enough VRR slack: they raise the margin less, and the floor
+    /// probes lower sooner.
+    pub fn set_vrr(&mut self, vrr: bool, refresh_interval: Duration) {
+        self.vrr = vrr;
+        self.refresh_interval = refresh_interval;
+        self.update_floor_vrr();
+    }
+
+    pub fn set_vrr_max_period(&mut self, max_period: Option<Duration>) {
+        self.vrr_max_period = max_period;
+        self.update_floor_vrr();
+    }
+
+    /// How late a frame can be with VRR before the display repeats a refresh instead of waiting
+    /// for it: up to the lowest refresh rate of the VRR range.
+    pub fn vrr_slack(&self) -> Duration {
+        self.vrr_max_period
+            .map(|max| max.saturating_sub(self.refresh_interval))
+            .unwrap_or_default()
+            .max(self.vrr_seen_slack)
+    }
+
+    fn update_floor_vrr(&mut self) {
+        self.floor
+            .set_vrr(self.vrr && self.vrr_slack() >= Self::VRR_MIN_SLACK);
     }
 
     /// Forgets the measured frame just presented, as its target VBlank says nothing.
@@ -801,6 +832,15 @@ impl RenderTimes {
             .map_or(Duration::ZERO, |last| now.saturating_sub(last));
         if missed {
             self.missed += 1;
+            // A repeated refresh shows the frame at least a refresh late, while the display
+            // waiting for it shows it at most the slack late. Up to a refresh late, it surely
+            // waited. Later than that, the slack from the EDID may not be the one the driver uses,
+            // so the miss counts as a repeat.
+            let repeated = self.vrr && late_by >= self.refresh_interval;
+            if self.vrr && !repeated && late_by > self.vrr_seen_slack {
+                self.vrr_seen_slack = late_by;
+                self.update_floor_vrr();
+            }
             if let Some(frame) = frame {
                 if self.misses.len() == Self::MAX_MISSES {
                     self.misses.pop_front();
@@ -808,6 +848,7 @@ impl RenderTimes {
                 self.misses.push_back(MissDetails {
                     number: self.missed,
                     late_by,
+                    repeated,
                     frame,
                 });
             }
@@ -822,7 +863,9 @@ impl RenderTimes {
                     let spare = frame.available.saturating_sub(frame.render_time);
                     self.floor.on_miss(now, spare);
                 }
-                let step = if self.floor.vrr {
+                // A miss that used up much of the slack warns that the next one may repeat.
+                let cheap = !repeated && late_by <= self.vrr_slack() / 2;
+                let step = if self.floor.vrr && cheap {
                     Self::VRR_MISS_STEP
                 } else {
                     Self::MISS_STEP
@@ -907,6 +950,7 @@ impl RenderTimes {
             adaptive,
             refresh_interval_us: refresh_interval.map(us),
             vrr: frame_clock.vrr(),
+            vrr_slack_us: frame_clock.vrr().then(|| us(self.vrr_slack())),
             budget_us: budget.map(us),
             miss_margin_us: us(self.miss_margin()),
             floor_us: us(self.floor.value),
@@ -925,6 +969,7 @@ impl RenderTimes {
                 .map(|miss| niri_ipc::RenderMiss {
                     number: miss.number,
                     late_by_us: us(miss.late_by),
+                    repeated: miss.repeated,
                     render_us: us(miss.frame.render_time),
                     wake_late_us: miss.frame.wake_late.map(us),
                     direct_scanout: miss.frame.direct_scanout,
@@ -7097,18 +7142,59 @@ mod render_times_tests {
         times.record_deadline(false, Duration::ZERO, secs(at));
     }
 
+    /// 180 Hz with VRR down to 48 Hz.
+    fn vrr_times() -> RenderTimes {
+        let mut times = RenderTimes::default();
+        times.set_vrr_max_period(Some(ms(20.83)));
+        times.set_vrr(true, ms(5.56));
+        times
+    }
+
     #[test]
     fn vrr_misses_raise_the_margin_less() {
-        let mut times = RenderTimes::default();
-        times.set_vrr(true);
+        let mut times = vrr_times();
         late_miss(&mut times, Duration::ZERO);
         assert_near(times.miss_margin(), times.floor.value + ms(0.1));
     }
 
     #[test]
-    fn vrr_floor_probes_sooner_and_backs_off_less() {
+    fn vrr_misses_that_repeat_a_refresh_raise_the_margin_fully() {
+        let mut times = vrr_times();
+        times.record_details(FrameDetails {
+            render_time: ms(0.1),
+            wake_late: None,
+            direct_scanout: true,
+            available: ms(0.1),
+        });
+        times.record_deadline(true, ms(20.83), Duration::ZERO);
+        assert!(times.misses[0].repeated);
+        assert_near(times.miss_margin(), times.floor.value + ms(0.5));
+    }
+
+    #[test]
+    fn vrr_without_slack_is_as_costly_as_without_vrr() {
+        // 60 Hz with VRR down to 60 Hz.
         let mut times = RenderTimes::default();
-        times.set_vrr(true);
+        times.set_vrr_max_period(Some(ms(16.67)));
+        times.set_vrr(true, ms(16.67));
+        assert!(!times.floor.vrr);
+        late_miss(&mut times, Duration::ZERO);
+        assert_near(times.miss_margin(), times.floor.value + ms(0.5));
+    }
+
+    #[test]
+    fn vrr_slack_is_learned_without_edid() {
+        let mut times = RenderTimes::default();
+        times.set_vrr(true, ms(16.67));
+        assert!(!times.floor.vrr);
+        times.record_deadline(true, ms(3.), Duration::ZERO);
+        assert_near(times.vrr_slack(), ms(3.));
+        assert!(times.floor.vrr);
+    }
+
+    #[test]
+    fn vrr_floor_probes_sooner_and_backs_off_less() {
+        let mut times = vrr_times();
         hit(&mut times, 0);
         hit(&mut times, 10);
         assert_near(times.floor.value, ms(0.9));

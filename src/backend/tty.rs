@@ -1544,6 +1544,15 @@ impl Tty {
         assert!(res.is_none(), "crtc must not have already existed");
 
         niri.add_output(output.clone(), Some(refresh_interval(mode)), vrr_enabled);
+        let vrr_max_period = get_edid_info(&device.drm, connector.handle())
+            .ok()
+            .and_then(|info| vrr_max_period(&info));
+        debug!("VRR max period from EDID: {vrr_max_period:?}");
+        niri.output_state
+            .get_mut(&output)
+            .unwrap()
+            .render_times
+            .set_vrr_max_period(vrr_max_period);
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -1710,7 +1719,7 @@ impl Tty {
                 let late_by = presentation_time.saturating_sub(target);
                 output_state
                     .render_times
-                    .set_vrr(output_state.frame_clock.vrr());
+                    .set_vrr(output_state.frame_clock.vrr(), refresh);
                 if output_state.steady_vblank {
                     output_state
                         .render_times
@@ -3573,6 +3582,17 @@ fn format_connector_name(connector: &connector::Info) -> String {
         connector.interface().as_str(),
         connector.interface_id(),
     )
+}
+
+/// A refresh at the lowest vertical rate of the EDID range limits.
+fn vrr_max_period(info: &libdisplay_info::info::Info) -> Option<Duration> {
+    let edid = info.edid()?;
+    let min_hz = edid
+        .display_descriptors()
+        .iter()
+        .find_map(|descriptor| descriptor.range_limits())?
+        .min_vert_rate_hz;
+    (min_hz > 0).then(|| Duration::from_secs_f64(1. / f64::from(min_hz)))
 }
 
 fn make_output_name(

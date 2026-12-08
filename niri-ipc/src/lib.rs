@@ -183,6 +183,8 @@ pub struct OutputRenderTimes {
     pub refresh_interval_us: Option<u64>,
     /// Whether VRR is active, so that late frames delay the VBlank instead of missing it.
     pub vrr: bool,
+    /// With VRR, how late a frame can be before the display repeats a refresh, in microseconds.
+    pub vrr_slack_us: Option<u64>,
     /// How long before the VBlank compositing starts, in microseconds, or `None` without a delay.
     pub budget_us: Option<u64>,
     /// Extra time added after missed VBlanks, in microseconds.
@@ -222,6 +224,8 @@ pub struct RenderMiss {
     pub number: u64,
     /// How much later than its target VBlank the frame was presented, in microseconds.
     pub late_by_us: u64,
+    /// Whether the display repeated a refresh with VRR, instead of waiting for the frame.
+    pub repeated: bool,
     /// From the scheduled start of the redraw until the frame was queued, in microseconds.
     pub render_us: u64,
     /// How late the render delay timer fired, in microseconds, or `None` without a timer.
