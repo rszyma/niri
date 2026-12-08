@@ -685,7 +685,7 @@ fn render_times_header(name_width: usize) -> String {
         "render",
         "frames per second",
         "content age",
-        "refresh, gaps in ms",
+        "refresh, times in ms",
         "",
         "saved",
         "budget",
@@ -701,8 +701,8 @@ fn render_times_header(name_width: usize) -> String {
         "max",
         "jump",
         "Hz",
-        "min",
         "max",
+        "jitter",
     )
 }
 
@@ -771,15 +771,18 @@ fn format_render_times(
 
     // Gaps of over 2.5 refreshes come from idling, not from the display.
     let new_gaps = since(t.vblank_gapped, |p| p.vblank_gapped) as usize;
-    let gaps: Vec<u64> = t.recent_vblank_gap_us
-        [t.recent_vblank_gap_us.len().saturating_sub(new_gaps)..]
-        .iter()
-        .copied()
-        .filter(|gap| {
-            t.refresh_interval_us
-                .is_none_or(|refresh| *gap <= refresh * 5 / 2)
-        })
-        .collect();
+    let is_shown = |gap: &u64| {
+        t.refresh_interval_us
+            .is_none_or(|refresh| *gap <= refresh * 5 / 2)
+    };
+    let window = &t.recent_vblank_gap_us[t.recent_vblank_gap_us.len().saturating_sub(new_gaps)..];
+    let gaps: Vec<u64> = window.iter().copied().filter(is_shown).collect();
+    // Frame pacing jitter: the largest change from one gap to the next.
+    let jitter = window
+        .windows(2)
+        .filter(|pair| pair.iter().all(is_shown))
+        .map(|pair| pair[0].abs_diff(pair[1]))
+        .max();
     let hz = match gaps.iter().sum::<u64>() / gaps.len().max(1) as u64 {
         0 => format!("{:>6}", "-"),
         avg => format!("{:>6.1}", 1_000_000. / avg as f64),
@@ -788,7 +791,7 @@ fn format_render_times(
     let mut line = format!(
         "{name:name_width$} {budget} {margin} {floor} | {render_avg} {render_max} | \
          {presented:>5} {not_presented:>5} {new_missed:>5} | \
-         {age_min} {age_avg} {age_max} {age_jump} | {hz} {gap_min} {gap_max} | {}/{}",
+         {age_min} {age_avg} {age_max} {age_jump} | {hz} {gap_max} {jitter} | {}/{}",
         t.missed,
         t.frames,
         margin = fmt_render_ms(t.adaptive.then_some(t.miss_margin_us)),
@@ -799,7 +802,7 @@ fn format_render_times(
         age_avg = fmt_render_ms(age_avg),
         age_max = fmt_render_ms(ages.iter().max().copied()),
         age_jump = fmt_render_ms(age_jump),
-        gap_min = fmt_render_ms(gaps.iter().min().copied()),
+        jitter = fmt_render_ms(jitter),
         gap_max = fmt_render_ms(gaps.iter().max().copied()),
     );
     if unmeasured > 0 {
@@ -1142,9 +1145,9 @@ mod tests {
         assert_snapshot!(
             format!("{}\n{line}\n{}\n{idle_line}", render_times_header(8), misses.join("\n")),
             @r"
-                         times in ms         |    render     | frames per second |         content age         | refresh, gaps in ms  |
-                  saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    min    max | missed/frames
-        HDMI-A-2   2.70   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9   5.56  11.12 | 3/1003
+                         times in ms         |    render     | frames per second |         content age         | refresh, times in ms |
+                  saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    max jitter | missed/frames
+        HDMI-A-2   2.70   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9  11.12   5.56 | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
         HDMI-A-2      -   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - |      -      -      - | 3/1003   (1 undelayed)
         "
