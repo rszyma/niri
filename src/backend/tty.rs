@@ -2079,7 +2079,11 @@ impl Tty {
                                 .render_times
                                 .record_presented(render_start.is_some());
                             output_state.render_times.record_flip(get_monotonic_time());
-                            output_state.latched_commit = niri.focused_commit;
+                            // Only frames with a new commit say how long content waited.
+                            output_state.latched_commit = niri
+                                .focused_commit
+                                .filter(|commit| output_state.queued_commit != Some(*commit));
+                            output_state.queued_commit = niri.focused_commit;
                             if let Some(start) = render_start {
                                 let render_time = get_monotonic_time().saturating_sub(start);
                                 output_state.render_times.record(render_time);

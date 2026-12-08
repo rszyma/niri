@@ -1135,10 +1135,10 @@ mod tests {
         }];
         let (line, misses) = format_render_times("HDMI-A-2", 8, &t, Some(&prev));
 
-        // Idle: nothing rendered, a content age of seconds, and a frame without the delay.
+        // Idle: nothing rendered, no new content, and a frame without the delay.
         let mut idle = render_times(1004, 3);
         idle.frames = 1003;
-        idle.recent_content_age_us = vec![2_305_430];
+        idle.content_aged = 1003;
         idle.unmeasured = 1;
         let (idle_line, _) = format_render_times("HDMI-A-2", 8, &idle, Some(&t));
 
@@ -1149,7 +1149,7 @@ mod tests {
                   saved budget margin  floor |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    max jitter | missed/frames
         HDMI-A-2   2.70   0.97   0.81   0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9  11.12   5.56 | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
-        HDMI-A-2      -   0.97   0.81   0.70 |      -      - |     1     0     0 |    >99    >99    >99      - |      -      -      - | 3/1003   (1 undelayed)
+        HDMI-A-2      -   0.97   0.81   0.70 |      -      - |     1     0     0 |      -      -      -      - |      -      -      - | 3/1003   (1 undelayed)
         "
         );
     }

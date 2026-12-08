@@ -485,8 +485,11 @@ pub struct OutputState {
     pub render_wake_late: Option<Duration>,
     /// Target VBlank of the measured frame waiting to be presented.
     pub render_target: Option<Duration>,
-    /// Commit time of the focused window when the frame waiting to be presented was queued.
+    /// Commit time of the focused window when the frame waiting to be presented was queued, if no
+    /// frame before it had that commit.
     pub latched_commit: Option<Duration>,
+    /// Commit time of the focused window when the last frame was queued.
+    pub queued_commit: Option<Duration>,
     /// Whether the last VBlank came about a refresh after the one before, so that frames
     /// targeting the next one say something about the margin.
     pub steady_vblank: bool,
@@ -3465,6 +3468,7 @@ impl Niri {
             render_wake_late: None,
             render_target: None,
             latched_commit: None,
+            queued_commit: None,
             steady_vblank: true,
             render_times: RenderTimes::default(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
