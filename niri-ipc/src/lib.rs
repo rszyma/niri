@@ -185,6 +185,8 @@ pub struct OutputRenderTimes {
     pub vrr: bool,
     /// With VRR, how late a frame can be before the display repeats a refresh, in microseconds.
     pub vrr_slack_us: Option<u64>,
+    /// Whether the driver fixed the refresh rate despite VRR, so that late frames miss it.
+    pub vrr_fixed: bool,
     /// How long before the VBlank compositing starts, in microseconds, or `None` without a delay.
     pub budget_us: Option<u64>,
     /// Extra time added after missed VBlanks, in microseconds.

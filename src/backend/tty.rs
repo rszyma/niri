@@ -1547,12 +1547,14 @@ impl Tty {
         let vrr_max_period = get_edid_info(&device.drm, connector.handle())
             .ok()
             .and_then(|info| vrr_max_period(&info));
-        debug!("VRR max period from EDID: {vrr_max_period:?}");
+        let amdgpu = smithay::reexports::drm::Device::get_driver(&device.drm)
+            .is_ok_and(|driver| driver.name() == "amdgpu");
+        debug!("VRR max period from EDID: {vrr_max_period:?}, amdgpu: {amdgpu}");
         niri.output_state
             .get_mut(&output)
             .unwrap()
             .render_times
-            .set_vrr_max_period(vrr_max_period);
+            .set_vrr_limits(vrr_max_period, amdgpu);
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -1706,20 +1708,23 @@ impl Tty {
             }
         }
 
+        if let Some(refresh) = refresh_interval {
+            output_state
+                .render_times
+                .set_vrr(output_state.frame_clock.vrr(), refresh);
+        }
+
         if let Some(target) = output_state.render_target.take() {
             if let (false, Some(refresh)) = (presentation_time.is_zero(), refresh_interval) {
                 // With VRR, a late frame does not miss its VBlank but delays it, and the display
                 // shows it as soon as the flip arrives.
-                let tolerance = if output_state.frame_clock.vrr() {
+                let tolerance = if output_state.render_times.vrr_variable() {
                     RenderTimes::VRR_LATE_TOLERANCE
                 } else {
                     refresh / 2
                 };
                 let missed = presentation_time > target + tolerance;
                 let late_by = presentation_time.saturating_sub(target);
-                output_state
-                    .render_times
-                    .set_vrr(output_state.frame_clock.vrr(), refresh);
                 if output_state.steady_vblank {
                     output_state
                         .render_times
@@ -2073,6 +2078,7 @@ impl Tty {
                             output_state
                                 .render_times
                                 .record_presented(render_start.is_some());
+                            output_state.render_times.record_flip(get_monotonic_time());
                             output_state.latched_commit = niri.focused_commit;
                             if let Some(start) = render_start {
                                 let render_time = get_monotonic_time().saturating_sub(start);

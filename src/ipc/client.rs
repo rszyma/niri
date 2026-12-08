@@ -629,7 +629,9 @@ fn watch_render_times(
 
 /// The two-line column header for `format_render_times`.
 fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
-    if t.vrr {
+    if t.vrr_fixed {
+        format!("{name} (VRR fixed)")
+    } else if t.vrr {
         let slack = t.vrr_slack_us.unwrap_or(0) as f64 / 1000.;
         format!("{name} (VRR, slack {slack:.2})")
     } else {
@@ -1044,6 +1046,7 @@ mod tests {
             refresh_interval_us: Some(5556),
             vrr: false,
             vrr_slack_us: None,
+            vrr_fixed: false,
             budget_us: Some(970),
             miss_margin_us: 810,
             floor_us: 700,

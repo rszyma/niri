@@ -541,6 +541,13 @@ pub struct RenderTimes {
     vrr_max_period: Option<Duration>,
     /// With VRR, the latest a frame was shown without the display repeating a refresh.
     vrr_seen_slack: Duration,
+    /// Whether the driver fixes the refresh rate with VRR below the range, see `record_flip`.
+    driver_fixes_refresh: bool,
+    /// Whether the driver fixed the refresh rate with VRR.
+    vrr_fixed: bool,
+    /// Frames in a row towards entering or leaving `vrr_fixed`.
+    vrr_fixed_count: u32,
+    last_flip: Option<Duration>,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -776,6 +783,8 @@ impl RenderTimes {
     pub const VRR_LATE_TOLERANCE: Duration = Duration::from_micros(250);
     /// With less VRR slack than this, misses are as costly as without VRR.
     const VRR_MIN_SLACK: Duration = Duration::from_millis(2);
+    const VRR_FIXED_ENTER_COUNT: u32 = 5;
+    const VRR_FIXED_EXIT_COUNT: u32 = 10;
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
@@ -799,8 +808,9 @@ impl RenderTimes {
         self.update_floor_vrr();
     }
 
-    pub fn set_vrr_max_period(&mut self, max_period: Option<Duration>) {
+    pub fn set_vrr_limits(&mut self, max_period: Option<Duration>, driver_fixes_refresh: bool) {
         self.vrr_max_period = max_period;
+        self.driver_fixes_refresh = driver_fixes_refresh;
         self.update_floor_vrr();
     }
 
@@ -813,9 +823,58 @@ impl RenderTimes {
             .max(self.vrr_seen_slack)
     }
 
+    /// Whether a late frame delays the VBlank instead of missing it.
+    pub fn vrr_variable(&self) -> bool {
+        self.vrr && !self.vrr_fixed
+    }
+
     fn update_floor_vrr(&mut self) {
         self.floor
-            .set_vrr(self.vrr && self.vrr_slack() >= Self::VRR_MIN_SLACK);
+            .set_vrr(self.vrr_variable() && self.vrr_slack() >= Self::VRR_MIN_SLACK);
+    }
+
+    /// Records when a frame was queued, to follow the driver fixing the refresh rate with VRR.
+    ///
+    /// Below the VRR range, amdgpu repeats frames to stay in it (low framerate compensation),
+    /// which needs a range whose top is at least twice its bottom. Without that, it instead
+    /// fixes the refresh rate at the top of the range after more than 5 frames in a row slower
+    /// than the range, and goes back to VRR after more than 10 frames in a row faster than its
+    /// bottom plus 1 Hz. Late frames then miss whole refreshes.
+    pub fn record_flip(&mut self, now: Duration) {
+        let Some(last) = self.last_flip.replace(now) else {
+            return;
+        };
+        let Some(max_period) = self.vrr_max_period.filter(|max| {
+            self.vrr && self.driver_fixes_refresh && *max < self.refresh_interval * 2
+        }) else {
+            self.vrr_fixed = false;
+            self.vrr_fixed_count = 0;
+            return;
+        };
+        let interval = now.saturating_sub(last);
+        let exit_interval = Duration::from_secs_f64(1. / (1. / max_period.as_secs_f64() + 1.));
+        let towards = if interval < exit_interval {
+            self.vrr_fixed
+        } else if interval > max_period {
+            !self.vrr_fixed
+        } else {
+            return;
+        };
+        if !towards {
+            self.vrr_fixed_count = 0;
+            return;
+        }
+        self.vrr_fixed_count += 1;
+        let count = if self.vrr_fixed {
+            Self::VRR_FIXED_EXIT_COUNT
+        } else {
+            Self::VRR_FIXED_ENTER_COUNT
+        };
+        if self.vrr_fixed_count > count {
+            self.vrr_fixed = !self.vrr_fixed;
+            self.vrr_fixed_count = 0;
+            self.update_floor_vrr();
+        }
     }
 
     /// Forgets the measured frame just presented, as its target VBlank says nothing.
@@ -836,8 +895,8 @@ impl RenderTimes {
             // waiting for it shows it at most the slack late. Up to a refresh late, it surely
             // waited. Later than that, the slack from the EDID may not be the one the driver uses,
             // so the miss counts as a repeat.
-            let repeated = self.vrr && late_by >= self.refresh_interval;
-            if self.vrr && !repeated && late_by > self.vrr_seen_slack {
+            let repeated = self.vrr_variable() && late_by >= self.refresh_interval;
+            if self.vrr_variable() && !repeated && late_by > self.vrr_seen_slack {
                 self.vrr_seen_slack = late_by;
                 self.update_floor_vrr();
             }
@@ -951,6 +1010,7 @@ impl RenderTimes {
             refresh_interval_us: refresh_interval.map(us),
             vrr: frame_clock.vrr(),
             vrr_slack_us: frame_clock.vrr().then(|| us(self.vrr_slack())),
+            vrr_fixed: frame_clock.vrr() && self.vrr_fixed,
             budget_us: budget.map(us),
             miss_margin_us: us(self.miss_margin()),
             floor_us: us(self.floor.value),
@@ -7145,7 +7205,7 @@ mod render_times_tests {
     /// 180 Hz with VRR down to 48 Hz.
     fn vrr_times() -> RenderTimes {
         let mut times = RenderTimes::default();
-        times.set_vrr_max_period(Some(ms(20.83)));
+        times.set_vrr_limits(Some(ms(20.83)), true);
         times.set_vrr(true, ms(5.56));
         times
     }
@@ -7175,7 +7235,7 @@ mod render_times_tests {
     fn vrr_without_slack_is_as_costly_as_without_vrr() {
         // 60 Hz with VRR down to 60 Hz.
         let mut times = RenderTimes::default();
-        times.set_vrr_max_period(Some(ms(16.67)));
+        times.set_vrr_limits(Some(ms(16.67)), true);
         times.set_vrr(true, ms(16.67));
         assert!(!times.floor.vrr);
         late_miss(&mut times, Duration::ZERO);
@@ -7190,6 +7250,57 @@ mod render_times_tests {
         times.record_deadline(true, ms(3.), Duration::ZERO);
         assert_near(times.vrr_slack(), ms(3.));
         assert!(times.floor.vrr);
+    }
+
+    /// 60 Hz with VRR down to 48 Hz, where amdgpu cannot repeat frames below the range.
+    fn vrr_60_times() -> RenderTimes {
+        let mut times = RenderTimes::default();
+        times.set_vrr_limits(Some(ms(20.83)), true);
+        times.set_vrr(true, ms(16.67));
+        times
+    }
+
+    fn flips(times: &mut RenderTimes, from: Duration, interval: f64, count: u32) -> Duration {
+        let mut at = from;
+        for _ in 0..count {
+            at += ms(interval);
+            times.record_flip(at);
+        }
+        at
+    }
+
+    #[test]
+    fn vrr_refresh_is_fixed_after_slow_frames_until_fast_ones() {
+        let mut times = vrr_60_times();
+        times.record_flip(Duration::ZERO);
+        let at = flips(&mut times, Duration::ZERO, 33.35, 5);
+        assert!(times.vrr_variable());
+        let at = flips(&mut times, at, 33.35, 1);
+        assert!(!times.vrr_variable());
+        assert!(!times.floor.vrr);
+
+        let at = flips(&mut times, at, 16.67, 10);
+        assert!(!times.vrr_variable());
+        flips(&mut times, at, 16.67, 1);
+        assert!(times.vrr_variable());
+        assert!(times.floor.vrr);
+    }
+
+    #[test]
+    fn vrr_refresh_is_not_fixed_by_other_drivers() {
+        let mut times = vrr_60_times();
+        times.set_vrr_limits(Some(ms(20.83)), false);
+        times.record_flip(Duration::ZERO);
+        flips(&mut times, Duration::ZERO, 33.35, 20);
+        assert!(times.vrr_variable());
+    }
+
+    #[test]
+    fn vrr_refresh_is_not_fixed_with_frame_repeats_below_the_range() {
+        let mut times = vrr_times();
+        times.record_flip(Duration::ZERO);
+        flips(&mut times, Duration::ZERO, 33.35, 20);
+        assert!(times.vrr_variable());
     }
 
     #[test]
