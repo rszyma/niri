@@ -782,9 +782,8 @@ impl RenderTimes {
     const MAX_MISSES: usize = 16;
     /// Budget before any samples.
     pub const INITIAL: Duration = Duration::from_millis(3);
-    /// With VRR, a frame presented later than its target by more than this missed it: the
-    /// display waited for the flip. Below it, the delay is within the noise of VBlank timestamps.
-    pub const VRR_LATE_TOLERANCE: Duration = Duration::from_micros(250);
+    /// Lower bound of `vrr_late_tolerance()`: the noise of VBlank timestamps.
+    const MIN_VRR_LATE_TOLERANCE: Duration = Duration::from_micros(250);
     /// With less VRR slack than this, misses are as costly as without VRR.
     const VRR_MIN_SLACK: Duration = Duration::from_millis(2);
     const VRR_FIXED_ENTER_COUNT: u32 = 5;
@@ -825,6 +824,13 @@ impl RenderTimes {
             .map(|max| max.saturating_sub(self.refresh_interval))
             .unwrap_or_default()
             .max(self.vrr_seen_slack)
+    }
+
+    /// With VRR, a frame presented later than its target by more than this missed it: the
+    /// display waited for the flip, and that refresh was longer than the others. It scales with
+    /// the refresh, as the unevenness is seen relative to it.
+    pub fn vrr_late_tolerance(refresh_interval: Duration) -> Duration {
+        (refresh_interval * 3 / 100).max(Self::MIN_VRR_LATE_TOLERANCE)
     }
 
     /// Whether a late frame delays the VBlank instead of missing it.
@@ -7319,6 +7325,13 @@ mod render_times_tests {
         times.record_flip(Duration::ZERO);
         flips(&mut times, Duration::ZERO, 33.35, 20);
         assert!(times.vrr_variable());
+    }
+
+    #[test]
+    fn vrr_late_tolerance_scales_with_the_refresh() {
+        assert_near(RenderTimes::vrr_late_tolerance(ms(16.67)), ms(0.5));
+        assert_near(RenderTimes::vrr_late_tolerance(ms(8.33)), ms(0.25));
+        assert_near(RenderTimes::vrr_late_tolerance(ms(2.78)), ms(0.25));
     }
 
     #[test]

@@ -1719,7 +1719,7 @@ impl Tty {
                 // With VRR, a late frame does not miss its VBlank but delays it, and the display
                 // shows it as soon as the flip arrives.
                 let tolerance = if output_state.render_times.vrr_variable() {
-                    RenderTimes::VRR_LATE_TOLERANCE
+                    RenderTimes::vrr_late_tolerance(refresh)
                 } else {
                     refresh / 2
                 };
