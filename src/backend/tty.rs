@@ -1583,6 +1583,17 @@ impl Tty {
         assert!(res.is_none(), "crtc must not have already existed");
 
         niri.add_output(output.clone(), Some(refresh_interval(mode)), vrr_enabled);
+        let vrr_max_period = get_edid_info(&device.drm, connector.handle())
+            .ok()
+            .and_then(|info| vrr_max_period(&info));
+        let amdgpu = smithay::reexports::drm::Device::get_driver(&device.drm)
+            .is_ok_and(|driver| driver.name() == "amdgpu");
+        debug!("VRR max period from EDID: {vrr_max_period:?}, amdgpu: {amdgpu}");
+        niri.output_state
+            .get_mut(&output)
+            .unwrap()
+            .render_times
+            .set_vrr_limits(vrr_max_period, amdgpu);
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -1733,6 +1744,12 @@ impl Tty {
         };
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
+
+        if let Some(refresh) = refresh_interval {
+            output_state
+                .render_times
+                .set_vrr(output_state.frame_clock.vrr(), refresh);
+        }
 
         let time = if presentation_time.is_zero() {
             now
@@ -2012,6 +2029,8 @@ impl Tty {
 
                             // Put the Tracy frame back since we are expecting a VBlank.
                             surface.vblank_frame = vblank_frame;
+
+                            output_state.render_times.record_flip(get_monotonic_time());
 
                             return RenderResult::Submitted;
                         }
@@ -3563,6 +3582,17 @@ fn format_connector_name(connector: &connector::Info) -> String {
         connector.interface().as_str(),
         connector.interface_id(),
     )
+}
+
+/// A refresh at the lowest vertical rate of the EDID range limits.
+fn vrr_max_period(info: &libdisplay_info::info::Info) -> Option<Duration> {
+    let edid = info.edid()?;
+    let min_hz = edid
+        .display_descriptors()
+        .iter()
+        .find_map(|descriptor| descriptor.range_limits())?
+        .min_vert_rate_hz;
+    (min_hz > 0).then(|| Duration::from_secs_f64(1. / f64::from(min_hz)))
 }
 
 fn make_output_name(

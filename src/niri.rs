@@ -554,6 +554,7 @@ pub struct OutputState {
     pub frame_callback_sequence: u32,
     /// Timer that starts a redraw `max-render-time` before the next VBlank.
     pub render_delay_timer: Option<RegistrationToken>,
+    pub render_times: RenderTimes,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
     pub backdrop_buffer: SolidColorBuffer,
@@ -564,6 +565,85 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+}
+
+/// Frame timing of an output, for the render delay.
+#[derive(Debug, Default)]
+pub struct RenderTimes {
+    vrr: bool,
+    refresh_interval: Duration,
+    /// With VRR, the longest the display waits for a frame, from the EDID range limits.
+    vrr_max_period: Option<Duration>,
+    /// Whether the driver fixes the refresh rate with VRR below the range, see `record_flip`.
+    driver_fixes_refresh: bool,
+    /// Whether the driver fixed the refresh rate with VRR.
+    vrr_fixed: bool,
+    /// Frames in a row towards entering or leaving `vrr_fixed`.
+    vrr_fixed_count: u32,
+    last_flip: Option<Duration>,
+}
+
+impl RenderTimes {
+    const VRR_FIXED_ENTER_COUNT: u32 = 5;
+    const VRR_FIXED_EXIT_COUNT: u32 = 10;
+
+    pub fn set_vrr(&mut self, vrr: bool, refresh_interval: Duration) {
+        self.vrr = vrr;
+        self.refresh_interval = refresh_interval;
+    }
+
+    pub fn set_vrr_limits(&mut self, max_period: Option<Duration>, driver_fixes_refresh: bool) {
+        self.vrr_max_period = max_period;
+        self.driver_fixes_refresh = driver_fixes_refresh;
+    }
+
+    /// Whether the driver fixed the refresh rate despite VRR.
+    pub fn vrr_fixed(&self) -> bool {
+        self.vrr && self.vrr_fixed
+    }
+
+    /// Records when a frame was queued, to follow the driver fixing the refresh rate with VRR.
+    ///
+    /// Below the VRR range, amdgpu repeats frames to stay in it (low framerate compensation),
+    /// which needs a range whose top is at least twice its bottom. Without that, it instead
+    /// fixes the refresh rate at the top of the range after more than 5 frames in a row slower
+    /// than the range, and goes back to VRR after more than 10 frames in a row faster than its
+    /// bottom plus 1 Hz. Late frames then miss whole refreshes.
+    pub fn record_flip(&mut self, now: Duration) {
+        let Some(last) = self.last_flip.replace(now) else {
+            return;
+        };
+        let Some(max_period) = self.vrr_max_period.filter(|max| {
+            self.vrr && self.driver_fixes_refresh && *max < self.refresh_interval * 2
+        }) else {
+            self.vrr_fixed = false;
+            self.vrr_fixed_count = 0;
+            return;
+        };
+        let interval = now.saturating_sub(last);
+        let exit_interval = Duration::from_secs_f64(1. / (1. / max_period.as_secs_f64() + 1.));
+        let towards = if interval < exit_interval {
+            self.vrr_fixed
+        } else if interval > max_period {
+            !self.vrr_fixed
+        } else {
+            return;
+        };
+        if !towards {
+            self.vrr_fixed_count = 0;
+            return;
+        }
+        self.vrr_fixed_count += 1;
+        let count = if self.vrr_fixed {
+            Self::VRR_FIXED_EXIT_COUNT
+        } else {
+            Self::VRR_FIXED_ENTER_COUNT
+        };
+        if self.vrr_fixed_count > count {
+            self.vrr_fixed = !self.vrr_fixed;
+            self.vrr_fixed_count = 0;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -3349,6 +3429,7 @@ impl Niri {
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
             frame_callback_sequence: 0,
             render_delay_timer: None,
+            render_times: RenderTimes::default(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
             lock_render_state,
@@ -8075,7 +8156,10 @@ fn render_delay(
     presentation_time: Duration,
 ) -> Option<Duration> {
     let max_render_time = max_render_time?;
-    if presentation_time.is_zero() {
+    // With the refresh rate fixed by the driver, a late redraw misses its VBlank, and at the
+    // half rate that follows, the driver keeps the refresh rate fixed. Without the delay, frames
+    // come at the full rate, so the driver goes back to VRR.
+    if presentation_time.is_zero() || output_state.render_times.vrr_fixed() {
         return None;
     }
     let refresh_interval = output_state.frame_clock.refresh_interval()?;
@@ -8125,5 +8209,73 @@ niri_render_elements! {
         Texture = PrimaryGpuTextureRenderElement,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
+    }
+}
+
+#[cfg(test)]
+mod render_times_tests {
+    use std::time::Duration;
+
+    use super::RenderTimes;
+
+    fn ms(ms: f64) -> Duration {
+        Duration::from_secs_f64(ms / 1000.)
+    }
+
+    /// 180 Hz with VRR down to 48 Hz.
+    fn vrr_times() -> RenderTimes {
+        let mut times = RenderTimes::default();
+        times.set_vrr_limits(Some(ms(20.83)), true);
+        times.set_vrr(true, ms(5.56));
+        times
+    }
+
+    /// 60 Hz with VRR down to 48 Hz, where amdgpu cannot repeat frames below the range.
+    fn vrr_60_times() -> RenderTimes {
+        let mut times = RenderTimes::default();
+        times.set_vrr_limits(Some(ms(20.83)), true);
+        times.set_vrr(true, ms(16.67));
+        times
+    }
+
+    fn flips(times: &mut RenderTimes, from: Duration, interval: f64, count: u32) -> Duration {
+        let mut at = from;
+        for _ in 0..count {
+            at += ms(interval);
+            times.record_flip(at);
+        }
+        at
+    }
+
+    #[test]
+    fn vrr_refresh_is_fixed_after_slow_frames_until_fast_ones() {
+        let mut times = vrr_60_times();
+        times.record_flip(Duration::ZERO);
+        let at = flips(&mut times, Duration::ZERO, 33.35, 5);
+        assert!(!times.vrr_fixed());
+        let at = flips(&mut times, at, 33.35, 1);
+        assert!(times.vrr_fixed());
+
+        let at = flips(&mut times, at, 16.67, 10);
+        assert!(times.vrr_fixed());
+        flips(&mut times, at, 16.67, 1);
+        assert!(!times.vrr_fixed());
+    }
+
+    #[test]
+    fn vrr_refresh_is_not_fixed_by_other_drivers() {
+        let mut times = vrr_60_times();
+        times.set_vrr_limits(Some(ms(20.83)), false);
+        times.record_flip(Duration::ZERO);
+        flips(&mut times, Duration::ZERO, 33.35, 20);
+        assert!(!times.vrr_fixed());
+    }
+
+    #[test]
+    fn vrr_refresh_is_not_fixed_with_frame_repeats_below_the_range() {
+        let mut times = vrr_times();
+        times.record_flip(Duration::ZERO);
+        flips(&mut times, Duration::ZERO, 33.35, 20);
+        assert!(!times.vrr_fixed());
     }
 }
