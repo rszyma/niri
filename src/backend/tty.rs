@@ -2068,6 +2068,23 @@ impl Tty {
                     niri.send_dmabuf_feedbacks(output, dmabuf_feedback, &res.states);
                 }
 
+                let now = get_monotonic_time();
+                let output_state = niri.output_state.get_mut(output).unwrap();
+                if let Some(start) = render_start.filter(|_| {
+                    !res.is_empty
+                        && output_state
+                            .render_times
+                            .too_late(now, target_presentation_time)
+                }) {
+                    // The swapchain buffer just drawn is not queued, so its damage must not count.
+                    drm_compositor.reset_buffer_ages();
+                    output_state
+                        .render_times
+                        .record_dropped(now.saturating_sub(start));
+                    output_state.redraw_after_drop = true;
+                    return RenderResult::NoDamage;
+                }
+
                 if !res.is_empty {
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);

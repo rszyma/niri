@@ -793,6 +793,7 @@ fn format_render_times(
     let presented = since(t.presented, |p| p.presented);
     let unmeasured = since(t.unmeasured, |p| p.unmeasured);
     let not_presented = since(t.not_presented, |p| p.not_presented);
+    let dropped = since(t.dropped, |p| p.dropped);
 
     let window = &t.recent_us[t.recent_us.len().saturating_sub(new_frames as usize)..];
     let render_avg = (!window.is_empty()).then(|| window.iter().sum::<u64>() / window.len() as u64);
@@ -847,6 +848,9 @@ fn format_render_times(
     if unmeasured > 0 {
         // Frames composited without the render delay, such as the first one after idle.
         line.push_str(&format!("   ({unmeasured} undelayed)"));
+    }
+    if dropped > 0 {
+        line.push_str(&format!("   ({dropped} dropped late)"));
     }
 
     let last_printed = prev.map_or(0, |p| p.missed);
@@ -1151,6 +1155,7 @@ mod tests {
             presented: frames,
             unmeasured: 0,
             not_presented: 0,
+            dropped: 0,
             misses: Vec::new(),
             content_aged: frames,
             recent_content_age_us: Vec::new(),

@@ -207,6 +207,10 @@ pub struct OutputRenderTimes {
     pub unmeasured: u64,
     /// Number of measured redraws that queued no frame, such as with nothing new to show.
     pub not_presented: u64,
+    /// Number of measured frames not queued, as they were done after their deadline: queued,
+    /// they would have shown at the VBlank after it, a refresh old.
+    #[serde(default)]
+    pub dropped: u64,
     /// Recent missed VBlanks, oldest first.
     pub misses: Vec<RenderMiss>,
     /// Number of presented frames with a content age since niri started.

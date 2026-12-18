@@ -532,6 +532,8 @@ pub struct OutputState {
     pub on_demand_vrr_enabled: bool,
     // After the last redraw, some ongoing animations still remain.
     pub unfinished_animations_remain: bool,
+    /// A frame was dropped for being late, so the next VBlank needs a redraw to show its content.
+    pub redraw_after_drop: bool,
     /// Last sequence received in a vblank event.
     pub last_drm_sequence: Option<u32>,
     pub vblank_throttle: VBlankThrottle,
@@ -604,6 +606,8 @@ pub struct RenderTimes {
     unmeasured: u64,
     /// Number of measured redraws that queued no frame, such as with nothing new to show.
     not_presented: u64,
+    /// Number of measured frames dropped for being done after their deadline.
+    dropped: u64,
     /// The measured frame waiting to be presented.
     pending: Option<FrameDetails>,
     /// Recent missed VBlanks, oldest first.
@@ -928,6 +932,7 @@ impl RenderTimes {
             presented: self.presented,
             unmeasured: self.unmeasured,
             not_presented: self.not_presented,
+            dropped: self.dropped,
             misses: std::mem::take(&mut self.misses),
             content_aged: self.content_aged,
             vblank_gapped: self.vblank_gapped,
@@ -1107,6 +1112,20 @@ impl RenderTimes {
         self.not_presented += 1;
     }
 
+    /// Whether a measured frame done at `now` is too late for `target`. Without VRR, the driver
+    /// would hold it until the VBlank after, where it would show a refresh old; dropping it lets
+    /// the redraw for that VBlank show newer content instead.
+    pub fn too_late(&self, now: Duration, target: Duration) -> bool {
+        let blank = self.blank_before_deadline();
+        !blank.is_zero() && now + blank > target
+    }
+
+    /// Records a measured frame dropped for being late, with its render time.
+    pub fn record_dropped(&mut self, render_time: Duration) {
+        self.record(render_time);
+        self.dropped += 1;
+    }
+
     /// Records how old the focused window's content was when a frame was presented.
     pub fn record_content_age(&mut self, age: Duration) {
         if self.content_ages.len() == Self::MAX_SAMPLES {
@@ -1169,6 +1188,7 @@ impl RenderTimes {
             presented: self.presented,
             unmeasured: self.unmeasured,
             not_presented: self.not_presented,
+            dropped: self.dropped,
             content_aged: self.content_aged,
             recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
             vblank_gapped: self.vblank_gapped,
@@ -3984,6 +4004,7 @@ impl Niri {
             redraw_state: RedrawState::Idle,
             on_demand_vrr_enabled: false,
             unfinished_animations_remain: false,
+            redraw_after_drop: false,
             frame_clock: FrameClock::new(refresh_interval, vrr),
             last_drm_sequence: None,
             vblank_throttle: VBlankThrottle::new(self.event_loop.clone(), name.connector.clone()),
@@ -6143,7 +6164,8 @@ impl Niri {
             }
         }
 
-        let needs_redraw = output_state.unfinished_animations_remain;
+        let needs_redraw = output_state.unfinished_animations_remain
+            || mem::take(&mut output_state.redraw_after_drop);
         // With VRR, no VBlank happened here: the display waits for the next frame, so a render
         // delay would only hold it back.
         let vblank = output_state
@@ -8877,6 +8899,21 @@ mod render_times_tests {
         // With VRR the driver takes the flip in the stretched blank.
         times.set_vrr(true, ms(16.67));
         assert_eq!(times.blank_before_deadline(), Duration::ZERO);
+    }
+
+    #[test]
+    fn frames_done_in_the_blank_are_too_late() {
+        let mut times = RenderTimes::default();
+        times.set_blank(ms(0.667));
+        times.set_vrr(false, ms(16.67));
+        let target = secs(10);
+        assert!(!times.too_late(target - ms(0.7), target));
+        assert!(times.too_late(target - ms(0.6), target));
+        assert!(times.too_late(target + ms(1.), target));
+
+        // With VRR, a late flip delays the VBlank instead of missing it.
+        times.set_vrr(true, ms(16.67));
+        assert!(!times.too_late(target - ms(0.6), target));
     }
 
     #[test]
