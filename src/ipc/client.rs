@@ -686,7 +686,7 @@ fn render_times_note(
     t: &OutputRenderTimes,
     prev: Option<&OutputRenderTimes>,
 ) -> Option<String> {
-    let state = |t: &OutputRenderTimes| (t.vrr, t.vrr_fixed, t.vrr_slack_us);
+    let state = |t: &OutputRenderTimes| (t.vrr, t.vrr_fixed, t.vrr_slack_us, t.blank_us);
     if prev.is_some_and(|prev| state(prev) == state(t)) {
         return None;
     }
@@ -702,7 +702,14 @@ fn render_times_note(
              later ones cost a whole refresh"
         )
     } else {
-        String::from("no VRR, late frames miss a whole refresh")
+        match t.blank_us {
+            Some(blank) => format!(
+                "no VRR, late frames miss a whole refresh; frames are due {:.2} ms before \
+                 the VBlank, when its blank starts",
+                blank as f64 / 1000.
+            ),
+            None => String::from("no VRR, late frames miss a whole refresh"),
+        }
     };
     Some(format!("* {name}: {note}"))
 }
@@ -1134,6 +1141,7 @@ mod tests {
             refresh_interval_us: Some(5556),
             vrr: false,
             vrr_slack_us: None,
+            blank_us: None,
             vrr_fixed: false,
             budget_us: Some(970),
             miss_margin_us: 810,

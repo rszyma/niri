@@ -1589,11 +1589,9 @@ impl Tty {
         let amdgpu = smithay::reexports::drm::Device::get_driver(&device.drm)
             .is_ok_and(|driver| driver.name() == "amdgpu");
         debug!("VRR max period from EDID: {vrr_max_period:?}, amdgpu: {amdgpu}");
-        niri.output_state
-            .get_mut(&output)
-            .unwrap()
-            .render_times
-            .set_vrr_limits(vrr_max_period, amdgpu);
+        let render_times = &mut niri.output_state.get_mut(&output).unwrap().render_times;
+        render_times.set_vrr_limits(vrr_max_period, amdgpu);
+        render_times.set_blank(vblank_duration(mode));
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -2679,6 +2677,7 @@ impl Tty {
                         surface.compositor.vrr_enabled(),
                     );
                     output_state.render_times.reset_for_mode_change();
+                    output_state.render_times.set_blank(vblank_duration(mode));
                     niri.output_resized(&output);
                 }
             }
@@ -3207,6 +3206,25 @@ fn refresh_interval(mode: DrmMode) -> Duration {
 
     let refresh_interval = (numerator + denominator / 2) / denominator;
     Duration::from_nanos(refresh_interval)
+}
+
+/// The vertical blank of `mode`, rounded up, as it moves deadlines earlier.
+fn vblank_duration(mode: DrmMode) -> Duration {
+    let clock = mode.clock() as u64;
+    if clock == 0 {
+        return Duration::ZERO;
+    }
+    let htotal = mode.hsync().2 as u64;
+    let vtotal = mode.vsync().2 as u64;
+    let vdisplay = mode.size().1 as u64;
+
+    let mut pixels = vtotal.saturating_sub(vdisplay) * htotal;
+    if mode.flags().contains(ModeFlags::DBLSCAN) {
+        pixels *= 2;
+    }
+
+    // The clock is in kHz.
+    Duration::from_nanos((pixels * 1_000_000).div_ceil(clock))
 }
 
 #[cfg(feature = "dbus")]
@@ -3757,7 +3775,34 @@ mod tests {
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
-    use crate::backend::tty::{calculate_drm_mode_from_modeline, calculate_mode_cvt};
+    use crate::backend::tty::{
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, vblank_duration,
+    };
+
+    #[test]
+    fn test_vblank_duration() {
+        // 1920x1080 at 60 Hz (CEA-861) and at 180 Hz (reduced blanking), from a monitor's EDID.
+        let mode = |clock, h: [u16; 4], v: [u16; 4]| {
+            calculate_drm_mode_from_modeline(&Modeline {
+                clock,
+                hdisplay: h[0],
+                hsync_start: h[1],
+                hsync_end: h[2],
+                htotal: h[3],
+                vdisplay: v[0],
+                vsync_start: v[1],
+                vsync_end: v[2],
+                vtotal: v[3],
+                hsync_polarity: HSyncPolarity::PHSync,
+                vsync_polarity: VSyncPolarity::PVSync,
+            })
+            .unwrap()
+        };
+        let mode60 = mode(148.5, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1125]);
+        let mode180 = mode(407.08, [1920, 1978, 2010, 2056], [1080, 1086, 1094, 1100]);
+        assert_eq!(vblank_duration(mode60).as_nanos(), 666_667);
+        assert_eq!(vblank_duration(mode180).as_nanos(), 101_013);
+    }
 
     #[test]
     fn test_calculate_drmmode_from_modeline() {

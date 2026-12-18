@@ -131,7 +131,8 @@ pub enum PreviewRender {
 pub enum MaxRenderTime {
     /// Measure the render time and learn the margin from missed VBlanks.
     Adaptive,
-    /// A fixed number of milliseconds. 0 turns the render delay off.
+    /// A fixed number of milliseconds before frames are due: the start of the vertical blank
+    /// without VRR, the VBlank with it. 0 turns the render delay off.
     Ms(f64),
 }
 

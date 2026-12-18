@@ -622,6 +622,9 @@ pub struct RenderTimes {
     shown_lagged: u64,
     vrr: bool,
     refresh_interval: Duration,
+    /// The vertical blank of the mode. Without VRR, a flip must be programmed before it starts,
+    /// while presentation times are the end of it.
+    blank: Duration,
     /// With VRR, the longest the display waits for a frame, from the EDID range limits.
     vrr_max_period: Option<Duration>,
     /// With VRR, the latest a frame was shown without the display repeating a refresh.
@@ -892,6 +895,20 @@ impl RenderTimes {
         self.update_floor_vrr();
     }
 
+    pub fn set_blank(&mut self, blank: Duration) {
+        self.blank = blank;
+    }
+
+    /// How long before the presentation time a frame must be queued at the latest. With VRR the
+    /// driver takes a flip anywhere in the stretched blank, so it is the presentation time itself.
+    pub fn blank_before_deadline(&self) -> Duration {
+        if self.vrr_variable() {
+            Duration::ZERO
+        } else {
+            self.blank
+        }
+    }
+
     pub fn set_vrr_limits(&mut self, max_period: Option<Duration>, driver_fixes_refresh: bool) {
         self.vrr_max_period = max_period;
         self.driver_fixes_refresh = driver_fixes_refresh;
@@ -905,6 +922,7 @@ impl RenderTimes {
         *self = Self {
             vrr_max_period: self.vrr_max_period,
             driver_fixes_refresh: self.driver_fixes_refresh,
+            blank: self.blank,
             frames: self.frames,
             missed: self.missed,
             presented: self.presented,
@@ -1042,7 +1060,10 @@ impl RenderTimes {
                 // A composite slower than usual by more than the floor means a busy GPU, which
                 // delays the flip after it too, so its miss says nothing about the floor.
                 if frame.render_time <= self.usual_render_time() + self.floor.value {
-                    let spare = frame.available.saturating_sub(frame.render_time);
+                    let spare = frame
+                        .available
+                        .saturating_sub(self.blank_before_deadline())
+                        .saturating_sub(frame.render_time);
                     self.floor.on_miss(now, spare);
                 }
                 // A miss that used up much of the slack warns that the next one may repeat.
@@ -1104,8 +1125,11 @@ impl RenderTimes {
     }
 
     /// The slowest recent render time plus the miss margin, or `initial` before any samples.
+    /// It counts back from `blank_before_deadline()` before the presentation time.
     pub fn max_render_time(&self, initial: Duration, refresh_interval: Duration) -> Duration {
-        let upper = refresh_interval.saturating_sub(Self::EDGE).max(Self::EDGE);
+        let upper = refresh_interval
+            .saturating_sub(Self::EDGE + self.blank_before_deadline())
+            .max(Self::EDGE);
         let Some(slowest) = self.samples.iter().max() else {
             return initial.min(upper);
         };
@@ -1123,16 +1147,19 @@ impl RenderTimes {
         let us = |d: Duration| d.as_micros() as u64;
         let refresh_interval = frame_clock.refresh_interval();
         let adaptive = max_render_time.is_adaptive();
+        let blank = self.blank_before_deadline();
         let budget = if adaptive {
             refresh_interval.map(|refresh| self.max_render_time(Self::INITIAL, refresh))
         } else {
             max_render_time.fixed()
-        };
+        }
+        .map(|budget| budget + blank);
         niri_ipc::OutputRenderTimes {
             adaptive,
             refresh_interval_us: refresh_interval.map(us),
             vrr: frame_clock.vrr(),
             vrr_slack_us: frame_clock.vrr().then(|| us(self.vrr_slack())),
+            blank_us: (!blank.is_zero()).then(|| us(blank)),
             vrr_fixed: frame_clock.vrr() && self.vrr_fixed,
             budget_us: budget.map(us),
             miss_margin_us: us(self.miss_margin()),
@@ -8719,7 +8746,8 @@ fn render_delay(
             .max_render_time(RenderTimes::INITIAL, refresh_interval),
         MaxRenderTime::Ms(_) => max_render_time.fixed()?,
     };
-    let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time)?;
+    let blank = output_state.render_times.blank_before_deadline();
+    let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time + blank)?;
     let delay = deadline.checked_sub(get_monotonic_time())?;
     (!delay.is_zero()).then_some(delay)
 }
@@ -8835,6 +8863,32 @@ mod render_times_tests {
             times.record_deadline(false, Duration::ZERO, Duration::from_secs(second));
         }
         assert_near(times.max_render_time(ms(3.), REFRESH), ms(2.));
+    }
+
+    #[test]
+    fn blank_moves_the_deadline_without_vrr() {
+        let mut times = RenderTimes::default();
+        times.set_blank(ms(0.667));
+        times.set_vrr(false, ms(16.67));
+        times.record(ms(1.));
+        assert_near(times.max_render_time(ms(3.), ms(16.67)), ms(2.));
+        assert_eq!(times.blank_before_deadline(), ms(0.667));
+
+        // With VRR the driver takes the flip in the stretched blank.
+        times.set_vrr(true, ms(16.67));
+        assert_eq!(times.blank_before_deadline(), Duration::ZERO);
+    }
+
+    #[test]
+    fn floor_counts_spare_from_the_start_of_the_blank() {
+        let mut times = RenderTimes::default();
+        times.set_blank(ms(0.667));
+        times.set_vrr(false, ms(16.67));
+        times.record(ms(0.1));
+        // 2 ms left before the presentation time is 1.333 ms before the blank starts.
+        miss(&mut times, 1, 2.);
+        miss(&mut times, 2, 2.);
+        assert_near(times.floor.value, ms(1.433));
     }
 
     #[test]
