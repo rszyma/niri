@@ -898,6 +898,26 @@ impl RenderTimes {
         self.update_floor_vrr();
     }
 
+    /// Forgets what was learned in the previous mode. The time a frame needs after it is queued
+    /// depends on the mode's timings, so render times, margins and floor start over. The VRR
+    /// limits of the display and the counters for `niri msg render-times` stay.
+    pub fn reset_for_mode_change(&mut self) {
+        *self = Self {
+            vrr_max_period: self.vrr_max_period,
+            driver_fixes_refresh: self.driver_fixes_refresh,
+            frames: self.frames,
+            missed: self.missed,
+            presented: self.presented,
+            unmeasured: self.unmeasured,
+            not_presented: self.not_presented,
+            misses: std::mem::take(&mut self.misses),
+            content_aged: self.content_aged,
+            vblank_gapped: self.vblank_gapped,
+            shown_lagged: self.shown_lagged,
+            ..Self::default()
+        };
+    }
+
     /// How late a frame can be with VRR before the display repeats a refresh instead of waiting
     /// for it: up to the lowest refresh rate of the VRR range.
     pub fn vrr_slack(&self) -> Duration {
@@ -8815,6 +8835,26 @@ mod render_times_tests {
             times.record_deadline(false, Duration::ZERO, Duration::from_secs(second));
         }
         assert_near(times.max_render_time(ms(3.), REFRESH), ms(2.));
+    }
+
+    #[test]
+    fn mode_change_forgets_what_was_learned() {
+        let mut times = RenderTimes::default();
+        times.set_vrr_limits(Some(ms(20.8)), true);
+        times.record(ms(1.));
+        // Repeated misses with spare left raise the floor, and each adds to the margin.
+        miss(&mut times, 1, 1.5);
+        miss(&mut times, 2, 1.5);
+        assert!(times.floor.value > ms(1.));
+        let missed = times.missed;
+
+        times.reset_for_mode_change();
+        assert_near(times.floor.value, ms(1.));
+        assert_near(times.miss_margin(), ms(1.));
+        assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(3.));
+        assert_eq!(times.vrr_max_period, Some(ms(20.8)));
+        assert!(times.driver_fixes_refresh);
+        assert_eq!(times.missed, missed);
     }
 
     fn secs(secs: u64) -> Duration {

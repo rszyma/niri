@@ -2678,6 +2678,7 @@ impl Tty {
                         Some(refresh_interval(mode)),
                         surface.compositor.vrr_enabled(),
                     );
+                    output_state.render_times.reset_for_mode_change();
                     niri.output_resized(&output);
                 }
             }
