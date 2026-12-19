@@ -905,7 +905,7 @@ struct MissDetails {
 
 impl RenderTimes {
     const MAX_SAMPLES: usize = 256;
-    /// The budget stays at least this, and at least this below a refresh.
+    /// The budget stays at least this below a refresh.
     const EDGE: Duration = Duration::from_micros(500);
     const MISS_STEP: Duration = Duration::from_micros(500);
     /// With VRR, a miss delays the VBlank by how late it was instead of repeating a refresh.
@@ -1216,7 +1216,8 @@ impl RenderTimes {
         let Some(slowest) = self.samples.iter().max() else {
             return initial.min(upper);
         };
-        (*slowest + self.miss_margin()).clamp(Self::EDGE, upper)
+        // No lower bound: the headroom is the margin for redraws slower than the slowest sample.
+        (*slowest + self.miss_margin()).min(upper)
     }
 }
 
@@ -8954,6 +8955,15 @@ mod render_times_tests {
         times.record(ms(1.2));
         times.record(ms(0.9));
         assert_eq!(times.max_render_time(ms(3.), REFRESH), ms(2.2));
+    }
+
+    #[test]
+    fn fast_redraws_get_only_the_headroom() {
+        // Like direct scanout with VRR: the budget is not raised above the redraw and headroom.
+        let mut times = vrr_times();
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
+        times.record(ms(0.1));
+        assert_near(times.max_render_time(ms(3.), REFRESH), ms(0.3));
     }
 
     #[test]
