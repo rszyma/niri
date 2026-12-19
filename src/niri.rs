@@ -670,8 +670,10 @@ pub struct FrameDetails {
 #[derive(Debug)]
 struct Headroom {
     value: Duration,
-    /// The fixed value from the config, or `None` to learn it.
+    /// The fixed value in use, or `None` to learn it.
     fixed: Option<Duration>,
+    /// The fixed values from the config without and with `vrr`, or `None` to learn them.
+    config: (Option<Duration>, Option<Duration>),
     /// With VRR, a miss costs only how late it was, so the headroom probes lower more often.
     vrr: bool,
     /// Since when `value` holds, or when measuring started.
@@ -703,6 +705,7 @@ impl Default for Headroom {
         Self {
             value: Self::INITIAL,
             fixed: None,
+            config: (None, None),
             vrr: false,
             since: None,
             last_miss: None,
@@ -757,20 +760,29 @@ impl Headroom {
         }
     }
 
-    /// Sets the fixed value from the config, or `None` to learn it from the initial value.
-    fn set_fixed(&mut self, fixed: Option<Duration>) {
+    /// Sets the fixed values from the config without and with `vrr`, or `None` to learn them.
+    fn set_fixed(&mut self, fixed: Option<Duration>, fixed_vrr: Option<Duration>) {
+        self.config = (fixed, fixed_vrr);
+        self.apply_fixed();
+    }
+
+    /// Switches to the fixed value for `vrr`. Going from a fixed value to learning starts from
+    /// the initial value.
+    fn apply_fixed(&mut self) {
+        let fixed = if self.vrr {
+            self.config.1
+        } else {
+            self.config.0
+        };
         if self.fixed == fixed {
             return;
         }
         *self = Self {
             value: fixed.unwrap_or(Self::INITIAL),
             fixed,
+            config: self.config,
             vrr: self.vrr,
-            hold: if self.vrr {
-                Self::VRR_MIN_HOLD
-            } else {
-                Self::MIN_HOLD
-            },
+            hold: self.min_hold(),
             ..Self::default()
         };
     }
@@ -779,6 +791,7 @@ impl Headroom {
         if self.vrr != vrr {
             self.vrr = vrr;
             self.hold = self.min_hold();
+            self.apply_fixed();
         }
     }
 
@@ -927,9 +940,10 @@ impl RenderTimes {
         self.update_headroom_vrr();
     }
 
-    /// Sets a fixed headroom from `max-render-time-headroom`, or `None` to learn it.
-    pub fn set_fixed_headroom(&mut self, fixed: Option<Duration>) {
-        self.headroom.set_fixed(fixed);
+    /// Sets the fixed headroom from `max-render-time-headroom` and `max-render-time-headroom-vrr`,
+    /// or `None` to learn it. The VRR one applies while misses are cheap with VRR.
+    pub fn set_fixed_headroom(&mut self, fixed: Option<Duration>, fixed_vrr: Option<Duration>) {
+        self.headroom.set_fixed(fixed, fixed_vrr);
     }
 
     pub fn set_blank(&mut self, blank: Duration) {
@@ -956,7 +970,7 @@ impl RenderTimes {
     /// depends on the mode's timings, so render times, margins and headroom start over. The VRR
     /// limits of the display and the counters for `niri msg render-times` stay.
     pub fn reset_for_mode_change(&mut self) {
-        let fixed_headroom = self.headroom.fixed;
+        let (fixed_headroom, fixed_headroom_vrr) = self.headroom.config;
         *self = Self {
             vrr_max_period: self.vrr_max_period,
             driver_fixes_refresh: self.driver_fixes_refresh,
@@ -973,7 +987,7 @@ impl RenderTimes {
             shown_lagged: self.shown_lagged,
             ..Self::default()
         };
-        self.headroom.set_fixed(fixed_headroom);
+        self.headroom.set_fixed(fixed_headroom, fixed_headroom_vrr);
     }
 
     /// How late a frame can be with VRR before the display repeats a refresh instead of waiting
@@ -6226,17 +6240,18 @@ impl Niri {
         needs_redraw: bool,
         monitors_active: bool,
     ) {
-        let (max_render_time, headroom) = {
+        let (max_render_time, headroom, headroom_vrr) = {
             let config = self.config.borrow();
             (
                 config.debug.max_render_time,
                 config.debug.max_render_time_headroom,
+                config.debug.max_render_time_headroom_vrr(),
             )
         };
         let output_state = self.output_state.get_mut(output).unwrap();
         output_state
             .render_times
-            .set_fixed_headroom(headroom.fixed());
+            .set_fixed_headroom(headroom.fixed(), headroom_vrr.fixed());
         // Nothing renders while the monitors are inactive, so there is no redraw to delay.
         let delay = monitors_active
             .then(|| render_delay(max_render_time, output_state, presentation_time))
@@ -8995,7 +9010,7 @@ mod render_times_tests {
     #[test]
     fn fixed_headroom_ignores_misses_and_hits() {
         let mut times = RenderTimes::default();
-        times.set_fixed_headroom(Some(ms(0.8)));
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
         assert_near(times.headroom.value, ms(0.8));
         hit(&mut times, 0);
         miss(&mut times, 100, 1.05);
@@ -9008,17 +9023,34 @@ mod render_times_tests {
         assert_near(times.miss_margin(), ms(0.8));
 
         // Back to learning: it starts over from the initial headroom.
-        times.set_fixed_headroom(None);
+        times.set_fixed_headroom(None, None);
         assert_near(times.headroom.value, ms(1.));
     }
 
     #[test]
     fn mode_change_keeps_the_fixed_headroom() {
         let mut times = RenderTimes::default();
-        times.set_fixed_headroom(Some(ms(0.8)));
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
         times.reset_for_mode_change();
         assert_near(times.headroom.value, ms(0.8));
         assert_eq!(times.headroom.fixed, Some(ms(0.8)));
+    }
+
+    #[test]
+    fn vrr_uses_its_own_fixed_headroom() {
+        let mut times = vrr_times();
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
+        assert!(times.headroom.vrr);
+        assert_near(times.headroom.value, ms(0.2));
+
+        // VRR off, or too little range below the refresh rate: misses cost a refresh again.
+        times.set_vrr(false, ms(5.56));
+        assert_near(times.headroom.value, ms(0.8));
+        times.set_vrr(true, ms(5.56));
+        assert_near(times.headroom.value, ms(0.2));
+        times.set_vrr_limits(Some(ms(6.)), true);
+        assert!(!times.headroom.vrr);
+        assert_near(times.headroom.value, ms(0.8));
     }
 
     fn secs(secs: u64) -> Duration {

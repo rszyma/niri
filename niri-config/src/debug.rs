@@ -32,6 +32,8 @@ pub struct Debug {
     pub nested_show_host_cursor: bool,
     pub max_render_time: MaxRenderTime,
     pub max_render_time_headroom: MaxRenderTimeHeadroom,
+    /// `None` for `MaxRenderTimeHeadroom::DEFAULT_VRR`, see `max_render_time_headroom_vrr()`.
+    pub max_render_time_headroom_vrr: Option<MaxRenderTimeHeadroom>,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -86,6 +88,8 @@ pub struct DebugPart {
     pub max_render_time: Option<MaxRenderTime>,
     #[knuffel(child, unwrap(argument))]
     pub max_render_time_headroom: Option<MaxRenderTimeHeadroom>,
+    #[knuffel(child, unwrap(argument))]
+    pub max_render_time_headroom_vrr: Option<MaxRenderTimeHeadroom>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -116,7 +120,12 @@ impl MergeWith<DebugPart> for Debug {
 
         merge_clone!((self, part), max_render_time, max_render_time_headroom);
 
-        merge_clone_opt!((self, part), preview_render, render_drm_device);
+        merge_clone_opt!(
+            (self, part),
+            preview_render,
+            render_drm_device,
+            max_render_time_headroom_vrr,
+        );
 
         self.ignored_drm_devices
             .extend(part.ignored_drm_devices.iter().cloned());
@@ -164,8 +173,20 @@ impl MaxRenderTime {
     }
 }
 
+impl Debug {
+    /// The headroom while VRR lets the display wait for a late frame.
+    pub fn max_render_time_headroom_vrr(&self) -> MaxRenderTimeHeadroom {
+        self.max_render_time_headroom_vrr
+            .unwrap_or(MaxRenderTimeHeadroom::DEFAULT_VRR)
+    }
+}
+
 /// With `max-render-time "adaptive"`, the lowest margin kept for what niri cannot measure after
 /// it queues a frame: the driver's commit and its programming of the flip.
+///
+/// `max-render-time-headroom-vrr` sets it for while VRR lets the display wait for a late frame,
+/// with enough range below the refresh rate. A late frame then shows only as much later as it was
+/// late, instead of a refresh later, so less headroom is worth it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MaxRenderTimeHeadroom {
     /// Learn it from missed VBlanks.
@@ -182,6 +203,10 @@ impl Default for MaxRenderTimeHeadroom {
 }
 
 impl MaxRenderTimeHeadroom {
+    /// With VRR, the headroom saves at most itself on the frames that would be late, and costs
+    /// itself on every frame. A little covers the noise of VBlank timestamps.
+    pub const DEFAULT_VRR: Self = Self::Ms(0.2);
+
     /// The fixed headroom, or `None` when adaptive.
     pub fn fixed(self) -> Option<Duration> {
         match self {
@@ -277,6 +302,17 @@ mod tests {
         assert_eq!(
             Config::default().debug.max_render_time_headroom,
             MaxRenderTimeHeadroom::Ms(0.8)
+        );
+
+        let text = "debug {\n    max-render-time-headroom-vrr 0\n}";
+        let config = Config::parse_mem(text).unwrap();
+        assert_eq!(
+            config.debug.max_render_time_headroom_vrr(),
+            MaxRenderTimeHeadroom::Ms(0.)
+        );
+        assert_eq!(
+            Config::default().debug.max_render_time_headroom_vrr(),
+            MaxRenderTimeHeadroom::Ms(0.2)
         );
     }
 }

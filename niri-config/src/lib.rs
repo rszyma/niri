@@ -2896,6 +2896,7 @@ mod tests {
                 max_render_time_headroom: Ms(
                     0.8,
                 ),
+                max_render_time_headroom_vrr: None,
             },
             workspaces: [
                 Workspace {
