@@ -631,6 +631,9 @@ pub struct RenderTimes {
     /// The vertical blank of the mode. Without VRR, a flip must be programmed before it starts,
     /// while presentation times are the end of it.
     blank: Duration,
+    /// The vertical sync and back porch of the mode. With VRR, the display stretches the front
+    /// porch until a flip comes, and these follow it before the presentation time.
+    blank_after_front_porch: Duration,
     /// With VRR, the longest the display waits for a frame, from the EDID range limits.
     vrr_max_period: Option<Duration>,
     /// With VRR, the latest a frame was shown without the display repeating a refresh.
@@ -948,15 +951,17 @@ impl RenderTimes {
         self.headroom.set_fixed(fixed, fixed_vrr);
     }
 
-    pub fn set_blank(&mut self, blank: Duration) {
+    pub fn set_blank(&mut self, blank: Duration, after_front_porch: Duration) {
         self.blank = blank;
+        self.blank_after_front_porch = after_front_porch;
     }
 
     /// How long before the presentation time a frame must be queued at the latest. With VRR the
-    /// driver takes a flip anywhere in the stretched blank, so it is the presentation time itself.
+    /// driver takes a flip anywhere in the stretched front porch, and the vertical sync and back
+    /// porch still pass before the presentation time; a later flip stretches the refresh.
     pub fn blank_before_deadline(&self) -> Duration {
         if self.vrr_variable() {
-            Duration::ZERO
+            self.blank_after_front_porch
         } else {
             self.blank
         }
@@ -977,6 +982,7 @@ impl RenderTimes {
             vrr_max_period: self.vrr_max_period,
             driver_fixes_refresh: self.driver_fixes_refresh,
             blank: self.blank,
+            blank_after_front_porch: self.blank_after_front_porch,
             frames: self.frames,
             missed: self.missed,
             presented: self.presented,
@@ -8992,23 +8998,24 @@ mod render_times_tests {
     }
 
     #[test]
-    fn blank_moves_the_deadline_without_vrr() {
+    fn blank_moves_the_deadline() {
         let mut times = RenderTimes::default();
-        times.set_blank(ms(0.667));
+        times.set_blank(ms(0.667), ms(0.6));
         times.set_vrr(false, ms(16.67));
         times.record(ms(1.));
         assert_near(times.max_render_time(ms(3.), ms(16.67)), ms(2.));
         assert_eq!(times.blank_before_deadline(), ms(0.667));
 
-        // With VRR the driver takes the flip in the stretched blank.
+        // With VRR the driver takes the flip in the stretched front porch, and the vertical sync
+        // and back porch follow.
         times.set_vrr(true, ms(16.67));
-        assert_eq!(times.blank_before_deadline(), Duration::ZERO);
+        assert_eq!(times.blank_before_deadline(), ms(0.6));
     }
 
     #[test]
     fn frames_done_in_the_blank_are_too_late() {
         let mut times = RenderTimes::default();
-        times.set_blank(ms(0.667));
+        times.set_blank(ms(0.667), ms(0.6));
         times.set_vrr(false, ms(16.67));
         let target = secs(10);
         assert!(!times.too_late(target - ms(0.7), target));
@@ -9023,7 +9030,7 @@ mod render_times_tests {
     #[test]
     fn headroom_counts_spare_from_the_start_of_the_blank() {
         let mut times = RenderTimes::default();
-        times.set_blank(ms(0.667));
+        times.set_blank(ms(0.667), ms(0.6));
         times.set_vrr(false, ms(16.67));
         times.record(ms(0.1));
         // 2 ms left before the presentation time is 1.333 ms before the blank starts.
@@ -9085,14 +9092,14 @@ mod render_times_tests {
     fn commit_deadline_counts_blank_margin_and_redraw() {
         let mut times = RenderTimes::default();
         times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
-        times.set_blank(ms(0.667));
+        times.set_blank(ms(0.667), ms(0.6));
         assert_near(times.commit_deadline(ms(0.1)), ms(1.567));
 
-        // With VRR the flip may come up to the VBlank itself.
+        // With VRR the flip may come up to the vertical sync and back porch.
         let mut times = vrr_times();
         times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
-        times.set_blank(ms(0.1));
-        assert_near(times.commit_deadline(ms(0.1)), ms(0.3));
+        times.set_blank(ms(0.1), ms(0.09));
+        assert_near(times.commit_deadline(ms(0.1)), ms(0.39));
     }
 
     #[test]

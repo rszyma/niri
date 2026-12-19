@@ -1592,7 +1592,8 @@ impl Tty {
         debug!("VRR max period from EDID: {vrr_max_period:?}, amdgpu: {amdgpu}");
         let render_times = &mut niri.output_state.get_mut(&output).unwrap().render_times;
         render_times.set_vrr_limits(vrr_max_period, amdgpu);
-        render_times.set_blank(vblank_duration(mode));
+        let (blank, after_front_porch) = vblank_durations(mode);
+        render_times.set_blank(blank, after_front_porch);
 
         if niri.monitors_active {
             // Redraw the new monitor.
@@ -2715,7 +2716,10 @@ impl Tty {
                         surface.compositor.vrr_enabled(),
                     );
                     output_state.render_times.reset_for_mode_change();
-                    output_state.render_times.set_blank(vblank_duration(mode));
+                    let (blank, after_front_porch) = vblank_durations(mode);
+                    output_state
+                        .render_times
+                        .set_blank(blank, after_front_porch);
                     niri.output_resized(&output);
                 }
             }
@@ -3247,22 +3251,25 @@ fn refresh_interval(mode: DrmMode) -> Duration {
 }
 
 /// The vertical blank of `mode`, rounded up, as it moves deadlines earlier.
-fn vblank_duration(mode: DrmMode) -> Duration {
+/// The vertical blank of the mode, and its part after the front porch (vertical sync and back
+/// porch).
+fn vblank_durations(mode: DrmMode) -> (Duration, Duration) {
     let clock = mode.clock() as u64;
     if clock == 0 {
-        return Duration::ZERO;
+        return (Duration::ZERO, Duration::ZERO);
     }
     let htotal = mode.hsync().2 as u64;
-    let vtotal = mode.vsync().2 as u64;
+    let (vsync_start, _, vtotal) = mode.vsync();
     let vdisplay = mode.size().1 as u64;
-
-    let mut pixels = vtotal.saturating_sub(vdisplay) * htotal;
-    if mode.flags().contains(ModeFlags::DBLSCAN) {
-        pixels *= 2;
-    }
-
-    // The clock is in kHz.
-    Duration::from_nanos((pixels * 1_000_000).div_ceil(clock))
+    let lines = |from: u64| {
+        let mut pixels = (vtotal as u64).saturating_sub(from) * htotal;
+        if mode.flags().contains(ModeFlags::DBLSCAN) {
+            pixels *= 2;
+        }
+        // The clock is in kHz.
+        Duration::from_nanos((pixels * 1_000_000).div_ceil(clock))
+    };
+    (lines(vdisplay), lines(vsync_start as u64))
 }
 
 #[cfg(feature = "dbus")]
@@ -3809,16 +3816,18 @@ unsafe fn init_libinput_plugin_system(libinput: &Libinput) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use insta::assert_debug_snapshot;
     use niri_config::output::Modeline;
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
     use crate::backend::tty::{
-        calculate_drm_mode_from_modeline, calculate_mode_cvt, vblank_duration,
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, vblank_durations,
     };
 
     #[test]
-    fn test_vblank_duration() {
+    fn test_vblank_durations() {
         // 1920x1080 at 60 Hz (CEA-861) and at 180 Hz (reduced blanking), from a monitor's EDID.
         let mode = |clock, h: [u16; 4], v: [u16; 4]| {
             calculate_drm_mode_from_modeline(&Modeline {
@@ -3838,8 +3847,12 @@ mod tests {
         };
         let mode60 = mode(148.5, [1920, 2008, 2052, 2200], [1080, 1084, 1089, 1125]);
         let mode180 = mode(407.08, [1920, 1978, 2010, 2056], [1080, 1086, 1094, 1100]);
-        assert_eq!(vblank_duration(mode60).as_nanos(), 666_667);
-        assert_eq!(vblank_duration(mode180).as_nanos(), 101_013);
+        let ns = |(blank, after_front_porch): (Duration, Duration)| {
+            (blank.as_nanos(), after_front_porch.as_nanos())
+        };
+        // 41 and 14 lines after the front porch.
+        assert_eq!(ns(vblank_durations(mode60)), (666_667, 607_408));
+        assert_eq!(ns(vblank_durations(mode180)), (101_013, 70_709));
     }
 
     #[test]
