@@ -195,8 +195,9 @@ pub struct OutputRenderTimes {
     pub budget_us: Option<u64>,
     /// Extra time added after missed VBlanks, in microseconds.
     pub miss_margin_us: u64,
-    /// Learned lowest miss margin, in microseconds.
-    pub floor_us: u64,
+    /// The lowest miss margin, for what comes after a frame is queued: fixed, or learned with
+    /// `max-render-time-headroom "adaptive"`. In microseconds.
+    pub headroom_us: u64,
     /// Number of measured frames since niri started.
     pub frames: u64,
     /// Number of measured frames that missed their VBlank since niri started.

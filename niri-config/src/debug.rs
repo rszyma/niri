@@ -31,6 +31,7 @@ pub struct Debug {
     pub disable_10bit_output: bool,
     pub nested_show_host_cursor: bool,
     pub max_render_time: MaxRenderTime,
+    pub max_render_time_headroom: MaxRenderTimeHeadroom,
 }
 
 #[derive(knuffel::Decode, Debug, Default, PartialEq)]
@@ -83,6 +84,8 @@ pub struct DebugPart {
     pub nested_show_host_cursor: Option<Flag>,
     #[knuffel(child, unwrap(argument))]
     pub max_render_time: Option<MaxRenderTime>,
+    #[knuffel(child, unwrap(argument))]
+    pub max_render_time_headroom: Option<MaxRenderTimeHeadroom>,
 }
 
 impl MergeWith<DebugPart> for Debug {
@@ -111,7 +114,7 @@ impl MergeWith<DebugPart> for Debug {
             nested_show_host_cursor,
         );
 
-        merge_clone!((self, part), max_render_time);
+        merge_clone!((self, part), max_render_time, max_render_time_headroom);
 
         merge_clone_opt!((self, part), preview_render, render_drm_device);
 
@@ -161,6 +164,49 @@ impl MaxRenderTime {
     }
 }
 
+/// With `max-render-time "adaptive"`, the lowest margin kept for what niri cannot measure after
+/// it queues a frame: the driver's commit and its programming of the flip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MaxRenderTimeHeadroom {
+    /// Learn it from missed VBlanks.
+    Adaptive,
+    /// A fixed number of milliseconds.
+    Ms(f64),
+}
+
+impl Default for MaxRenderTimeHeadroom {
+    /// Like Mutter's fixed margin for the KMS commit.
+    fn default() -> Self {
+        Self::Ms(0.8)
+    }
+}
+
+impl MaxRenderTimeHeadroom {
+    /// The fixed headroom, or `None` when adaptive.
+    pub fn fixed(self) -> Option<Duration> {
+        match self {
+            Self::Adaptive => None,
+            Self::Ms(ms) => Some(Duration::from_secs_f64(ms / 1000.)),
+        }
+    }
+}
+
+/// Decodes `"adaptive"` as `None`, or a number of milliseconds.
+fn decode_adaptive_or_ms<S: knuffel::traits::ErrorSpan>(
+    val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+    ctx: &mut knuffel::decode::Context<S>,
+) -> Result<Option<f64>, DecodeError<S>> {
+    match &**val {
+        knuffel::ast::Literal::String(ref s) if &**s == "adaptive" => Ok(None),
+        knuffel::ast::Literal::String(_) => Err(DecodeError::conversion(
+            val,
+            "expected \"adaptive\" or a number of milliseconds",
+        )),
+        _ => <FloatOrInt<0, 1000> as knuffel::DecodeScalar<S>>::raw_decode(val, ctx)
+            .map(|ms| Some(ms.0)),
+    }
+}
+
 impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for MaxRenderTime {
     fn type_check(
         type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
@@ -173,17 +219,23 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for MaxRenderTime {
         val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
         ctx: &mut knuffel::decode::Context<S>,
     ) -> Result<Self, DecodeError<S>> {
-        match &**val {
-            knuffel::ast::Literal::String(ref s) if &**s == "adaptive" => Ok(Self::Adaptive),
-            knuffel::ast::Literal::String(_) => {
-                ctx.emit_error(DecodeError::conversion(
-                    val,
-                    "expected \"adaptive\" or a number of milliseconds",
-                ));
-                Ok(Self::default())
-            }
-            _ => FloatOrInt::<0, 1000>::raw_decode(val, ctx).map(|ms| Self::Ms(ms.0)),
-        }
+        decode_adaptive_or_ms(val, ctx).map(|ms| ms.map_or(Self::Adaptive, Self::Ms))
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for MaxRenderTimeHeadroom {
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        <FloatOrInt<0, 1000> as knuffel::DecodeScalar<S>>::type_check(type_name, ctx);
+    }
+
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<Self, DecodeError<S>> {
+        decode_adaptive_or_ms(val, ctx).map(|ms| ms.map_or(Self::Adaptive, Self::Ms))
     }
 }
 
@@ -208,5 +260,23 @@ mod tests {
         assert_eq!(parse("\"auto\""), None);
         assert_eq!(parse("2000"), None);
         assert_eq!(Config::default().debug.max_render_time, MaxRenderTime::Ms(0.));
+    }
+
+    #[test]
+    fn parse_max_render_time_headroom() {
+        let parse = |value: &str| {
+            let text = format!("debug {{\n    max-render-time-headroom {value}\n}}");
+            Config::parse_mem(&text)
+                .ok()
+                .map(|c| c.debug.max_render_time_headroom)
+        };
+        assert_eq!(parse("\"adaptive\""), Some(MaxRenderTimeHeadroom::Adaptive));
+        assert_eq!(parse("0.5"), Some(MaxRenderTimeHeadroom::Ms(0.5)));
+        assert_eq!(parse("1"), Some(MaxRenderTimeHeadroom::Ms(1.)));
+        assert_eq!(parse("\"auto\""), None);
+        assert_eq!(
+            Config::default().debug.max_render_time_headroom,
+            MaxRenderTimeHeadroom::Ms(0.8)
+        );
     }
 }
