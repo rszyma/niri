@@ -567,6 +567,8 @@ pub struct OutputState {
     pub render_wake_late: Option<Duration>,
     /// Target VBlank of the measured frame waiting to be presented.
     pub render_target: Option<Duration>,
+    /// A redraw too late for its VBlank, held for the next one.
+    pub late_redraw: LateRedraw,
     /// Commit time of the focused window when the frame waiting to be presented was queued, if no
     /// frame before it had that commit.
     pub latched_commit: Option<Duration>,
@@ -610,6 +612,10 @@ pub struct RenderTimes {
     not_presented: u64,
     /// Number of measured frames dropped for being done after their deadline.
     dropped: u64,
+    /// Number of redraws too late for their VBlank, held for the next one.
+    held: u64,
+    /// When recent redraws that a commit started were queued, and how long they took.
+    commit_redraws: VecDeque<(Duration, Duration)>,
     /// The measured frame waiting to be presented.
     pending: Option<FrameDetails>,
     /// Recent missed VBlanks, oldest first.
@@ -922,6 +928,8 @@ impl RenderTimes {
     const VRR_MIN_SLACK: Duration = Duration::from_millis(2);
     const VRR_FIXED_ENTER_COUNT: u32 = 5;
     const VRR_FIXED_EXIT_COUNT: u32 = 10;
+    /// How long redraws that a commit started count for the commit deadline.
+    const COMMIT_REDRAW_WINDOW: Duration = Duration::from_secs(1);
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
@@ -989,6 +997,7 @@ impl RenderTimes {
             unmeasured: self.unmeasured,
             not_presented: self.not_presented,
             dropped: self.dropped,
+            held: self.held,
             misses: std::mem::take(&mut self.misses),
             content_aged: self.content_aged,
             vblank_gapped: self.vblank_gapped,
@@ -1183,6 +1192,33 @@ impl RenderTimes {
         self.dropped += 1;
     }
 
+    /// Records how long a redraw that a commit started took until its frame was queued at `now`.
+    pub fn record_commit_redraw(&mut self, now: Duration, redraw: Duration) {
+        while self
+            .commit_redraws
+            .front()
+            .is_some_and(|(at, _)| *at + Self::COMMIT_REDRAW_WINDOW < now)
+            || self.commit_redraws.len() >= Self::MAX_SAMPLES
+        {
+            self.commit_redraws.pop_front();
+        }
+        self.commit_redraws.push_back((now, redraw));
+    }
+
+    /// The slowest redraw that a commit started in the last `COMMIT_REDRAW_WINDOW`, if any.
+    pub fn slowest_commit_redraw(&self, now: Duration) -> Option<Duration> {
+        self.commit_redraws
+            .iter()
+            .filter(|(at, _)| *at + Self::COMMIT_REDRAW_WINDOW >= now)
+            .map(|(_, redraw)| *redraw)
+            .max()
+    }
+
+    /// Records a redraw too late for its VBlank, held for the next one.
+    pub fn record_held(&mut self) {
+        self.held += 1;
+    }
+
     /// Records how old the focused window's content was when a frame was presented.
     pub fn record_content_age(&mut self, age: Duration) {
         if self.content_ages.len() == Self::MAX_SAMPLES {
@@ -1254,6 +1290,7 @@ impl RenderTimes {
             unmeasured: self.unmeasured,
             not_presented: self.not_presented,
             dropped: self.dropped,
+            held: self.held,
             content_aged: self.content_aged,
             recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
             vblank_gapped: self.vblank_gapped,
@@ -1434,6 +1471,17 @@ pub struct PendingMruCommit {
     id: MappedId,
     token: RegistrationToken,
     stamp: Duration,
+}
+
+/// A redraw too late for its VBlank, held until the commit deadline of the next one.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LateRedraw {
+    #[default]
+    None,
+    /// Waiting for the render delay timer.
+    Held,
+    /// The timer fired: the redraw runs now, and is not held again.
+    Due,
 }
 
 impl RedrawState {
@@ -4081,6 +4129,7 @@ impl Niri {
             render_start: None,
             render_wake_late: None,
             render_target: None,
+            late_redraw: LateRedraw::None,
             latched_commit: None,
             queued_commit: None,
             steady_vblank: true,
@@ -6023,6 +6072,10 @@ impl Niri {
 
         let target_presentation_time = state.frame_clock.next_presentation_time();
 
+        if self.hold_late_redraw(backend, output, target_presentation_time) {
+            return;
+        }
+
         // Freeze the clock at the target time.
         self.clock.set_unadjusted(target_presentation_time);
 
@@ -6155,6 +6208,53 @@ impl Niri {
             self.render_windows_for_image_copy_capture(renderer, output, target_presentation_time);
             self.render_for_image_copy_cursor_capture(renderer, output, target_presentation_time);
         });
+    }
+
+    /// Holds a redraw that did not start from the render delay, such as for a client commit, when
+    /// it is too late for its VBlank: until the deadline that niri reports for commits to the next
+    /// one.
+    ///
+    /// Without VRR, a frame queued after the deadline shows at the VBlank after its target, and
+    /// takes that VBlank: a newer frame committed in time for it waits a refresh more. Held, the
+    /// redraw takes the newest content at that deadline. Nothing shows later than without the
+    /// hold, as niri shows a commit at its reported deadline in time.
+    fn hold_late_redraw(&mut self, backend: &Backend, output: &Output, target: Duration) -> bool {
+        let max_render_time_on = self.config.borrow().debug.max_render_time.is_on();
+        let monitors_active = self.monitors_active && backend.is_active();
+        let state = self.output_state.get_mut(output).unwrap();
+        if mem::take(&mut state.late_redraw) == LateRedraw::Due
+            || !max_render_time_on
+            || !monitors_active
+            || !matches!(state.redraw_state, RedrawState::Queued)
+            || state.render_start.is_some()
+            || state.frame_clock.vrr()
+            || state.render_times.vrr_fixed()
+            || state.render_times.blank_before_deadline().is_zero()
+        {
+            return false;
+        }
+        let Some(refresh) = state.frame_clock.refresh_interval() else {
+            return false;
+        };
+        let now = get_monotonic_time();
+        // Without a recent redraw for a commit, there is no telling how long this one takes.
+        let Some(redraw) = state.render_times.slowest_commit_redraw(now) else {
+            return false;
+        };
+        let deadline = state.render_times.commit_deadline(redraw);
+        if target <= now || now + deadline <= target {
+            return false;
+        }
+        let Some(delay) = (target + refresh)
+            .checked_sub(deadline + now)
+            .filter(|delay| !delay.is_zero())
+        else {
+            return false;
+        };
+        state.render_times.record_held();
+        self.queue_delayed_redraw(output, delay, true);
+        self.output_state.get_mut(output).unwrap().late_redraw = LateRedraw::Held;
+        true
     }
 
     fn queue_estimated_vblank_timer(&mut self, output: Output, target_presentation_time: Duration) {
@@ -6304,6 +6404,7 @@ impl Niri {
         if let Some(token) = output_state.render_delay_timer.take() {
             self.event_loop.remove(token);
         }
+        output_state.late_redraw = LateRedraw::None;
         // WaitingForVBlank holds back queued redraws until the timer fires.
         output_state.redraw_state = RedrawState::WaitingForVBlank { redraw_needed };
 
@@ -6324,6 +6425,10 @@ impl Niri {
             return;
         };
         output_state.render_delay_timer = None;
+        let held = output_state.late_redraw == LateRedraw::Held;
+        if held {
+            output_state.late_redraw = LateRedraw::Due;
+        }
         let RedrawState::WaitingForVBlank { redraw_needed } = output_state.redraw_state else {
             self.queue_redraw(output);
             return;
@@ -6332,7 +6437,9 @@ impl Niri {
         if !redraw_needed {
             return;
         }
-        if self.config.borrow().debug.max_render_time.is_on() {
+        // A held redraw renders like the commit that started it: its time does not count as
+        // niri's own.
+        if !held && self.config.borrow().debug.max_render_time.is_on() {
             // From the time the timer should have fired, so that a late wakeup counts as render
             // time.
             let now = get_monotonic_time();
@@ -9020,6 +9127,18 @@ mod render_times_tests {
         // and back porch follow.
         times.set_vrr(true, ms(16.67));
         assert_eq!(times.blank_before_deadline(), ms(0.6));
+    }
+
+    #[test]
+    fn commit_deadline_counts_the_slowest_recent_commit_redraw() {
+        let mut times = RenderTimes::default();
+        assert_eq!(times.slowest_commit_redraw(ms(1000.)), None);
+        times.record_commit_redraw(ms(1000.), ms(2.5));
+        times.record_commit_redraw(ms(1500.), ms(0.3));
+        assert_eq!(times.slowest_commit_redraw(ms(1600.)), Some(ms(2.5)));
+        // The slow one is older than the window by now.
+        assert_eq!(times.slowest_commit_redraw(ms(2100.)), Some(ms(0.3)));
+        assert_eq!(times.slowest_commit_redraw(ms(2600.)), None);
     }
 
     #[test]

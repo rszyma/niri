@@ -2101,10 +2101,18 @@ impl Tty {
                         // a refresh later.
                         Some(_) => target_presentation_time.saturating_sub(render_begin),
                         // A commit started this redraw, which any commit could have done that
-                        // left this redraw its time and the margin.
-                        None => niri.output_state[output]
-                            .render_times
-                            .commit_deadline(get_monotonic_time().saturating_sub(render_begin)),
+                        // left the margin and the time of the slowest such redraw of the last
+                        // second: the deadline then also holds when the next one composites where
+                        // this one did not.
+                        None => {
+                            let now = get_monotonic_time();
+                            let times =
+                                &mut niri.output_state.get_mut(output).unwrap().render_times;
+                            times.record_commit_redraw(now, now.saturating_sub(render_begin));
+                            times.commit_deadline(
+                                times.slowest_commit_redraw(now).unwrap_or_default(),
+                            )
+                        }
                     });
                     let data = (
                         presentation_feedbacks,

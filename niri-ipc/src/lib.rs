@@ -212,6 +212,10 @@ pub struct OutputRenderTimes {
     /// they would have shown at the VBlank after it, a refresh old.
     #[serde(default)]
     pub dropped: u64,
+    /// Number of redraws too late for their VBlank, such as for a client commit, held until the
+    /// commit deadline of the next VBlank to show the newest content then.
+    #[serde(default)]
+    pub held: u64,
     /// Recent missed VBlanks, oldest first.
     pub misses: Vec<RenderMiss>,
     /// Number of presented frames with a content age since niri started.

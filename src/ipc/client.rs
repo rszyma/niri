@@ -794,6 +794,7 @@ fn format_render_times(
     let unmeasured = since(t.unmeasured, |p| p.unmeasured);
     let not_presented = since(t.not_presented, |p| p.not_presented);
     let dropped = since(t.dropped, |p| p.dropped);
+    let held = since(t.held, |p| p.held);
 
     let window = &t.recent_us[t.recent_us.len().saturating_sub(new_frames as usize)..];
     let render_avg = (!window.is_empty()).then(|| window.iter().sum::<u64>() / window.len() as u64);
@@ -851,6 +852,9 @@ fn format_render_times(
     }
     if dropped > 0 {
         line.push_str(&format!("   ({dropped} dropped late)"));
+    }
+    if held > 0 {
+        line.push_str(&format!("   ({held} held for the next refresh)"));
     }
 
     let last_printed = prev.map_or(0, |p| p.missed);
@@ -1156,6 +1160,7 @@ mod tests {
             unmeasured: 0,
             not_presented: 0,
             dropped: 0,
+            held: 0,
             misses: Vec::new(),
             content_aged: frames,
             recent_content_age_us: Vec::new(),
