@@ -2094,9 +2094,11 @@ impl Tty {
                         niri.take_presentation_feedbacks(output, &res.states);
                     let mut deadline_feedbacks = niri.take_deadline_feedbacks(output);
                     deadline_feedbacks.set_deadline(match render_start {
-                        // niri redrew on its own: a commit after the redraw started would have
-                        // waited for the next refresh.
-                        Some(start) => target_presentation_time.saturating_sub(start),
+                        // niri redrew on its own: a commit after this render took the elements
+                        // would have waited for the next refresh. Not from the start of the
+                        // redraw: when it renders after the VBlank it was meant for, the target is
+                        // a refresh later.
+                        Some(_) => target_presentation_time.saturating_sub(render_begin),
                         // A commit started this redraw, which any commit could have done that
                         // left this redraw its time and the margin.
                         None => niri.output_state[output]
