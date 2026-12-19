@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<protocol name="xx_presentation_deadline_v1">
+  <copyright>
+    Copyright © 2026 niri contributors
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the "Software"),
+    to deal in the Software without restriction, including without limitation
+    the rights to use, copy, modify, merge, publish, distribute, sublicense,
+    and/or sell copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice (including the next
+    paragraph) shall be included in all copies or substantial portions of the
+    Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+  </copyright>
+
+  <description summary="the latest time a content update could have been committed">
+    An experimental stand-in for the content_update_deadline event that
+    wayland-protocols merge request !454 proposes for wp_presentation_feedback
+    ("presentation-time: add an event describing the commit deadline"),
+    until that is merged. It carries the same information in a separate
+    object, so that compositors need not change their wp_presentation.
+
+    A client that commits just in time for a refresh otherwise learns how late
+    it may commit only from missed refreshes.
+
+    Warning! The protocol described in this file is experimental and backward
+    incompatible changes may be made. It will be replaced by the event in
+    wp_presentation_feedback once that is part of wayland-protocols.
+  </description>
+
+  <interface name="xx_presentation_deadline_manager_v1" version="1">
+    <request name="destroy" type="destructor">
+      <description summary="unbind from the deadline interface">
+        Informs the server that the client will no longer be using this
+        object. Existing feedback objects are not affected.
+      </description>
+    </request>
+
+    <request name="feedback">
+      <description summary="request the deadline for a content update">
+        Like wp_presentation.feedback: requests the deadline for the content
+        update of the next wl_surface.commit on the given surface. The
+        feedback object receives either content_update_deadline or discarded,
+        under the same conditions as wp_presentation_feedback receives
+        presented or discarded.
+      </description>
+      <arg name="surface" type="object" interface="wl_surface"
+           summary="target surface"/>
+      <arg name="callback" type="new_id" interface="xx_presentation_deadline_feedback_v1"
+           summary="new feedback object"/>
+    </request>
+  </interface>
+
+  <interface name="xx_presentation_deadline_feedback_v1" version="1">
+    <description summary="the deadline of one content update">
+      One object corresponds to one content update submission
+      (wl_surface.commit). It is destroyed after its event.
+    </description>
+
+    <event name="content_update_deadline" type="destructor">
+      <description summary="the content update deadline for the presentation cycle">
+        Describes the latching deadline for the presentation of the related
+        content update, expressed as a duration before its presentation
+        timestamp (as wp_presentation_feedback.presented reports it). A
+        content update committed later than this could not have been
+        presented in the same refresh. The client can use it to decide when
+        to commit in the next cycle.
+
+        The compositor sends it when the content update is presented, before
+        the presented event of a wp_presentation_feedback for the same
+        content update, if there is one.
+      </description>
+      <arg name="tv_nsec" type="uint" summary="duration in nanoseconds"/>
+    </event>
+
+    <event name="discarded" type="destructor">
+      <description summary="the content update was not displayed">
+        The content update was never displayed to the user.
+      </description>
+    </event>
+  </interface>
+</protocol>

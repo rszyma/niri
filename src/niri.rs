@@ -166,6 +166,7 @@ use crate::protocols::foreign_toplevel::{self, ForeignToplevelManagerState};
 use crate::protocols::gamma_control::GammaControlManagerState;
 use crate::protocols::mutter_x11_interop::MutterX11InteropManagerState;
 use crate::protocols::output_management::OutputManagementManagerState;
+use crate::protocols::presentation_deadline::{DeadlineFeedbacks, PresentationDeadlineState};
 use crate::protocols::screencopy::{Screencopy, ScreencopyManagerState};
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
@@ -356,6 +357,7 @@ pub struct Niri {
     pub gamma_control_manager_state: GammaControlManagerState,
     pub activation_state: XdgActivationState,
     pub mutter_x11_interop_state: MutterX11InteropManagerState,
+    pub presentation_deadline_state: PresentationDeadlineState,
 
     // This will not work as is outside of tests, so it is gated with #[cfg(test)] for now. In
     // particular, shaders will need to learn about the single pixel buffer. Also, it must be
@@ -1190,6 +1192,13 @@ impl RenderTimes {
         }
         self.vblank_gaps.push_back(gap);
         self.vblank_gapped += 1;
+    }
+
+    /// How long before the presentation time a client must have committed for a redraw that its
+    /// commit starts, and which takes `redraw` until it is queued: the blank, the miss margin and
+    /// the redraw itself.
+    pub fn commit_deadline(&self, redraw: Duration) -> Duration {
+        self.blank_before_deadline() + self.miss_margin() + redraw
     }
 
     /// The slowest recent render time plus the miss margin, or `initial` before any samples.
@@ -3496,6 +3505,8 @@ impl Niri {
 
         let mutter_x11_interop_state =
             MutterX11InteropManagerState::new::<State, _>(&display_handle, move |_| true);
+        let presentation_deadline_state =
+            PresentationDeadlineState::new::<State, _>(&display_handle, |_| true);
 
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
@@ -3733,6 +3744,7 @@ impl Niri {
             gamma_control_manager_state,
             activation_state,
             mutter_x11_interop_state,
+            presentation_deadline_state,
             #[cfg(test)]
             single_pixel_buffer_state,
 
@@ -6988,6 +7000,39 @@ impl Niri {
         feedback
     }
 
+    /// Takes the `xx_presentation_deadline_v1` feedbacks of the content updates shown on `output`,
+    /// for the same surfaces as `take_presentation_feedbacks()`.
+    pub fn take_deadline_feedbacks(&self, output: &Output) -> DeadlineFeedbacks {
+        let mut feedbacks = DeadlineFeedbacks::default();
+        let mut take = |surface: &WlSurface, states: &SurfaceData| {
+            if surface_primary_scanout_output(surface, states).as_ref() == Some(output) {
+                feedbacks.take_from(states);
+            }
+        };
+
+        if let CursorImageStatus::Surface(surface) = &self.cursor_manager.cursor_image() {
+            with_surfaces_surface_tree(surface, &mut take);
+        }
+        if let Some(surface) = self.dnd_icon.as_ref().map(|icon| &icon.surface) {
+            with_surfaces_surface_tree(surface, &mut take);
+        }
+        for mapped in self.layout.windows_for_output(output) {
+            mapped.window.with_surfaces(&mut take);
+        }
+        for surface in layer_map_for_output(output).layers() {
+            surface.with_surfaces(&mut take);
+        }
+        if let Some(surface) = &self.output_state[output].lock_surface {
+            let surface = surface.wl_surface();
+            with_surfaces_surface_tree(surface, &mut take);
+            for (popup, _) in PopupManager::popups_for_surface(surface) {
+                with_surfaces_surface_tree(popup.wl_surface(), &mut take);
+            }
+        }
+
+        feedbacks
+    }
+
     pub fn render_for_screencopy_with_damage(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -9034,6 +9079,20 @@ mod render_times_tests {
         times.reset_for_mode_change();
         assert_near(times.headroom.value, ms(0.8));
         assert_eq!(times.headroom.fixed, Some(ms(0.8)));
+    }
+
+    #[test]
+    fn commit_deadline_counts_blank_margin_and_redraw() {
+        let mut times = RenderTimes::default();
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
+        times.set_blank(ms(0.667));
+        assert_near(times.commit_deadline(ms(0.1)), ms(1.567));
+
+        // With VRR the flip may come up to the VBlank itself.
+        let mut times = vrr_times();
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
+        times.set_blank(ms(0.1));
+        assert_near(times.commit_deadline(ms(0.1)), ms(0.3));
     }
 
     #[test]

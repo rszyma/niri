@@ -66,6 +66,7 @@ use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
 use crate::niri::{FrameDetails, Niri, RedrawState, RenderTimes, State};
+use crate::protocols::presentation_deadline::DeadlineFeedbacks;
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
@@ -125,7 +126,7 @@ pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Er
 type GbmDrmCompositor = DrmCompositor<
     GbmAllocator<DeviceFd>,
     GbmFramebufferExporter<DeviceFd>,
-    (OutputPresentationFeedback, Duration),
+    (OutputPresentationFeedback, DeadlineFeedbacks, Duration),
     DeviceFd,
 >;
 
@@ -1850,7 +1851,7 @@ impl Tty {
 
         // Mark the last frame as submitted.
         match surface.compositor.frame_submitted() {
-            Ok(Some((mut feedback, target_presentation_time))) => {
+            Ok(Some((mut feedback, deadline_feedbacks, target_presentation_time))) => {
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -1871,6 +1872,8 @@ impl Tty {
                     flags.insert(wp_presentation_feedback::Kind::HwClock);
                 }
 
+                // Before the presented events, as xx_presentation_deadline_v1 says.
+                deadline_feedbacks.presented();
                 feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
 
                 if !presentation_time.is_zero() {
@@ -1940,6 +1943,7 @@ impl Tty {
         target_presentation_time: Duration,
     ) -> RenderResult {
         let span = tracy_client::span!("Tty::render");
+        let render_begin = get_monotonic_time();
 
         let mut rv = RenderResult::Skipped;
 
@@ -2088,7 +2092,22 @@ impl Tty {
                 if !res.is_empty {
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
-                    let data = (presentation_feedbacks, target_presentation_time);
+                    let mut deadline_feedbacks = niri.take_deadline_feedbacks(output);
+                    deadline_feedbacks.set_deadline(match render_start {
+                        // niri redrew on its own: a commit after the redraw started would have
+                        // waited for the next refresh.
+                        Some(start) => target_presentation_time.saturating_sub(start),
+                        // A commit started this redraw, which any commit could have done that
+                        // left this redraw its time and the margin.
+                        None => niri.output_state[output]
+                            .render_times
+                            .commit_deadline(get_monotonic_time().saturating_sub(render_begin)),
+                    });
+                    let data = (
+                        presentation_feedbacks,
+                        deadline_feedbacks,
+                        target_presentation_time,
+                    );
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
