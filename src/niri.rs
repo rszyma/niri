@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, mem, thread};
 
 use _server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecorationsMode;
@@ -196,7 +196,7 @@ use crate::utils::xwayland::satellite::Satellite;
 use crate::utils::{
     center, center_f64, get_monotonic_time, ipc_transform_to_smithay, is_mapped, logical_output,
     make_screenshot_path, output_matches_name, output_size, panel_orientation,
-    send_scale_transform, winit_scale, write_png_rgba8, xwayland,
+    send_scale_transform, winit_scale, with_toplevel_role, write_png_rgba8, xwayland,
 };
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 use crate::window::{InitialConfigureState, Mapped, ResolvedWindowRules, Unmapped, WindowRef};
@@ -278,8 +278,11 @@ pub struct Niri {
     // Dmabuf readiness pre-commit hook for a surface.
     pub dmabuf_pre_commit_hook: HashMap<WlSurface, HookId>,
 
-    /// When the focused window last committed, for the content age in `niri msg render-times`.
-    pub focused_commit: Option<Duration>,
+    /// The last commit of a focused window and when it was, for `niri msg render-times`.
+    pub focused_commit: Option<(MappedId, Duration)>,
+
+    /// Number of commits of focused windows, for `niri msg render-times`.
+    pub focused_commits: u64,
 
     /// Clients to notify about their blockers being cleared.
     pub blocker_cleared_tx: Sender<Client>,
@@ -571,9 +574,9 @@ pub struct OutputState {
     pub late_redraw: LateRedraw,
     /// Commit time of the focused window when the frame waiting to be presented was queued, if no
     /// frame before it had that commit.
-    pub latched_commit: Option<Duration>,
+    pub latched_commit: Option<(MappedId, Duration)>,
     /// Commit time of the focused window when the last frame was queued.
-    pub queued_commit: Option<Duration>,
+    pub queued_commit: Option<(MappedId, Duration)>,
     /// Whether the last VBlank came about a refresh after the one before, so that frames
     /// targeting the next one say something about the margin.
     pub steady_vblank: bool,
@@ -620,6 +623,12 @@ pub struct RenderTimes {
     pending: Option<FrameDetails>,
     /// Recent missed VBlanks, oldest first.
     misses: VecDeque<MissDetails>,
+    /// The frame waiting to be shown.
+    queued_frame: Option<QueuedFrame>,
+    /// Recently shown frames, oldest first.
+    shown_frames: VecDeque<niri_ipc::ShownFrame>,
+    /// Number of shown frames recorded.
+    shown: u64,
     /// How old the focused window's newest commit was at each recent presentation.
     content_ages: VecDeque<Duration>,
     /// Number of content ages recorded.
@@ -651,6 +660,22 @@ pub struct RenderTimes {
     /// Frames in a row towards entering or leaving `vrr_fixed`.
     vrr_fixed_count: u32,
     last_flip: Option<Duration>,
+}
+
+/// The steps of a frame until it was queued, for `niri msg render-times`.
+#[derive(Debug, Clone, Copy)]
+pub struct QueuedFrame {
+    /// The focused window, if it is on this output.
+    pub window: Option<MappedId>,
+    /// The last commit of a focused window, if no frame before this one had it. The focus can
+    /// have changed since.
+    pub commit: Option<(MappedId, Duration)>,
+    /// When the redraw started, or was going to start with a render delay.
+    pub start: Duration,
+    pub queued: Duration,
+    /// Whether the redraw started from the render delay.
+    pub delayed: bool,
+    pub direct_scanout: bool,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -930,6 +955,10 @@ impl RenderTimes {
     const VRR_FIXED_EXIT_COUNT: u32 = 10;
     /// How long redraws that a commit started count for the commit deadline.
     const COMMIT_REDRAW_WINDOW: Duration = Duration::from_secs(1);
+    /// How long shown frames are kept: longer than the second between two requests of
+    /// `niri msg render-times`.
+    const SHOWN_FRAMES_WINDOW: Duration = Duration::from_millis(1500);
+    const MAX_SHOWN_FRAMES: usize = 1024;
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
@@ -1002,6 +1031,8 @@ impl RenderTimes {
             content_aged: self.content_aged,
             vblank_gapped: self.vblank_gapped,
             shown_lagged: self.shown_lagged,
+            shown_frames: std::mem::take(&mut self.shown_frames),
+            shown: self.shown,
             ..Self::default()
         };
         self.headroom.set_fixed(fixed_headroom, fixed_headroom_vrr);
@@ -1214,6 +1245,40 @@ impl RenderTimes {
             .max()
     }
 
+    /// Keeps the steps of the frame just queued until it is shown.
+    pub fn record_queued(&mut self, frame: QueuedFrame) {
+        self.queued_frame = Some(frame);
+    }
+
+    /// Records that the queued frame was shown at `now`, or forgets it without a presentation time.
+    pub fn record_shown(&mut self, now: Option<Duration>) {
+        let (Some(frame), Some(now)) = (self.queued_frame.take(), now) else {
+            return;
+        };
+        let us = |d: Duration| d.as_micros() as u64;
+        let oldest = us(now.saturating_sub(Self::SHOWN_FRAMES_WINDOW));
+        while self
+            .shown_frames
+            .front()
+            .is_some_and(|frame| frame.shown_us < oldest)
+            || self.shown_frames.len() >= Self::MAX_SHOWN_FRAMES
+        {
+            self.shown_frames.pop_front();
+        }
+        let commit = frame.commit.filter(|(id, _)| Some(*id) == frame.window);
+        self.shown += 1;
+        self.shown_frames.push_back(niri_ipc::ShownFrame {
+            number: self.shown,
+            window_id: frame.window.map(MappedId::get),
+            ready_us: commit.map(|(_, time)| us(time)),
+            started_us: us(frame.start),
+            queued_us: us(frame.queued),
+            shown_us: us(now),
+            delayed: frame.delayed,
+            direct_scanout: frame.direct_scanout,
+        });
+    }
+
     /// Records a redraw too late for its VBlank, held for the next one.
     pub fn record_held(&mut self) {
         self.held += 1;
@@ -1310,6 +1375,11 @@ impl RenderTimes {
                 })
                 .collect(),
             recent_us: self.samples.iter().copied().map(us).collect(),
+            recent_frames: self.shown_frames.iter().copied().collect(),
+            content_commits: 0,
+            focused_window: None,
+            monotonic_us: 0,
+            unix_us: 0,
         }
     }
 }
@@ -1317,10 +1387,24 @@ impl RenderTimes {
 impl Niri {
     pub fn ipc_render_times(&self) -> HashMap<String, niri_ipc::OutputRenderTimes> {
         let max_render_time = self.config.borrow().debug.max_render_time;
+        let focused_window = self.layout.focus().map(|mapped| niri_ipc::FocusedWindow {
+            id: mapped.id().get(),
+            app_id: with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone()),
+        });
+        let monotonic_us = get_monotonic_time().as_micros() as u64;
+        let unix_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_micros() as u64);
         self.output_state
             .iter()
             .map(|(output, state)| {
-                let times = state.render_times.ipc(max_render_time, &state.frame_clock);
+                let times = niri_ipc::OutputRenderTimes {
+                    content_commits: self.focused_commits,
+                    focused_window: focused_window.clone(),
+                    monotonic_us,
+                    unix_us,
+                    ..state.render_times.ipc(max_render_time, &state.frame_clock)
+                };
                 (output.name(), times)
             })
             .collect()
@@ -3304,8 +3388,6 @@ impl State {
         to_introspect: &async_channel::Sender<NiriToIntrospect>,
         msg: IntrospectToNiri,
     ) {
-        use crate::utils::with_toplevel_role;
-
         let IntrospectToNiri::GetWindows = msg;
         let _span = tracy_client::span!("GetWindows");
 
@@ -3735,6 +3817,7 @@ impl Niri {
             root_surface: HashMap::new(),
             dmabuf_pre_commit_hook: HashMap::new(),
             focused_commit: None,
+            focused_commits: 0,
             blocker_cleared_tx,
             blocker_cleared_rx,
             monitors_active: true,
@@ -9040,12 +9123,71 @@ niri_render_elements! {
 mod render_times_tests {
     use std::time::Duration;
 
-    use super::{FrameDetails, RenderTimes};
+    use super::{FrameDetails, MappedId, QueuedFrame, RenderTimes};
 
     const REFRESH: Duration = Duration::from_micros(5556);
 
     fn ms(ms: f64) -> Duration {
         Duration::from_secs_f64(ms / 1000.)
+    }
+
+    #[test]
+    fn shown_frames_keep_their_steps_and_numbers() {
+        let mut times = RenderTimes::default();
+        let queue = |times: &mut RenderTimes, at: Duration| {
+            times.record_queued(QueuedFrame {
+                window: Some(MappedId::specific(7)),
+                commit: Some((MappedId::specific(7), at)),
+                start: at + ms(2.),
+                queued: at + ms(2.1),
+                delayed: true,
+                direct_scanout: true,
+            });
+        };
+
+        queue(&mut times, ms(1000.));
+        times.record_shown(Some(ms(1003.2)));
+        assert_eq!(
+            times.shown_frames.back(),
+            Some(&niri_ipc::ShownFrame {
+                number: 1,
+                window_id: Some(7),
+                ready_us: Some(1_000_000),
+                started_us: 1_002_000,
+                queued_us: 1_002_100,
+                shown_us: 1_003_200,
+                delayed: true,
+                direct_scanout: true,
+            })
+        );
+
+        // Without a presentation time, the frame does not count, nor does the next VBlank.
+        queue(&mut times, ms(1005.));
+        times.record_shown(None);
+        times.record_shown(Some(ms(1008.)));
+        assert_eq!(times.shown_frames.len(), 1);
+
+        // Old frames go, and the numbers go on.
+        queue(&mut times, ms(3000.));
+        times.record_shown(Some(ms(3003.)));
+        let numbers: Vec<_> = times.shown_frames.iter().map(|f| f.number).collect();
+        assert_eq!(numbers, [2]);
+    }
+
+    #[test]
+    fn shown_frame_leaves_out_the_commit_of_another_window() {
+        let mut times = RenderTimes::default();
+        times.record_queued(QueuedFrame {
+            window: Some(MappedId::specific(8)),
+            commit: Some((MappedId::specific(7), ms(1000.))),
+            start: ms(1002.),
+            queued: ms(1002.1),
+            delayed: true,
+            direct_scanout: false,
+        });
+        times.record_shown(Some(ms(1003.2)));
+        let frame = times.shown_frames.back().unwrap();
+        assert_eq!((frame.window_id, frame.ready_us), (Some(8), None));
     }
 
     #[test]

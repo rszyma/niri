@@ -234,6 +234,58 @@ pub struct OutputRenderTimes {
     pub recent_vblank_gap_us: Vec<u64>,
     /// Most recent render times in microseconds, oldest first.
     pub recent_us: Vec<u64>,
+    /// Recently shown frames, oldest first: up to 1.5 seconds before the newest one.
+    #[serde(default)]
+    pub recent_frames: Vec<ShownFrame>,
+    /// Number of commits of focused windows since niri started, shown or not.
+    #[serde(default)]
+    pub content_commits: u64,
+    /// The focused window.
+    #[serde(default)]
+    pub focused_window: Option<FocusedWindow>,
+    /// The monotonic clock when these statistics were taken, in microseconds. The times in
+    /// `recent_frames` are on the same clock.
+    #[serde(default)]
+    pub monotonic_us: u64,
+    /// The Unix time when these statistics were taken, in microseconds.
+    #[serde(default)]
+    pub unix_us: u64,
+}
+
+/// The steps of a frame on its way to the screen, in microseconds of the monotonic clock.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct ShownFrame {
+    /// Which shown frame of the output this was, counting from 1 since it was connected.
+    pub number: u64,
+    /// Id of the focused window when the frame was queued, if it was on this output.
+    pub window_id: Option<u64>,
+    /// When the newest frame of that window was ready, with its GPU work done, or `None` if this
+    /// frame shows nothing new of it.
+    pub ready_us: Option<u64>,
+    /// When niri started the redraw, or was going to start it with a render delay.
+    pub started_us: u64,
+    /// When niri queued the frame for the display. If `delayed`, niri waited for its GPU work
+    /// before that.
+    pub queued_us: u64,
+    /// The VBlank which showed the frame: the time that clients get from the presentation-time
+    /// protocol.
+    pub shown_us: u64,
+    /// Whether niri scheduled the redraw after the last VBlank, normally with the render delay,
+    /// instead of redrawing at once, such as for a client commit.
+    pub delayed: bool,
+    /// Whether a client buffer went to the display without compositing.
+    pub direct_scanout: bool,
+}
+
+/// The focused window in the render time statistics.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct FocusedWindow {
+    /// Unique id of this window.
+    pub id: u64,
+    /// Application ID, if set.
+    pub app_id: Option<String>,
 }
 
 /// A measured frame that missed its VBlank.

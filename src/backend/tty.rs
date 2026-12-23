@@ -65,7 +65,7 @@ use wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use super::{IpcOutputMap, RenderResult};
 use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
-use crate::niri::{FrameDetails, Niri, RedrawState, RenderTimes, State};
+use crate::niri::{FrameDetails, Niri, QueuedFrame, RedrawState, RenderTimes, State};
 use crate::protocols::presentation_deadline::DeadlineFeedbacks;
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
@@ -1745,7 +1745,7 @@ impl Tty {
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
 
-        if let Some(commit) = output_state.latched_commit.take() {
+        if let Some((_, commit)) = output_state.latched_commit.take() {
             if !presentation_time.is_zero() {
                 let age = presentation_time.saturating_sub(commit);
                 output_state.render_times.record_content_age(age);
@@ -1849,6 +1849,10 @@ impl Tty {
                 true
             }
         };
+
+        output_state
+            .render_times
+            .record_shown((!presentation_time.is_zero()).then_some(presentation_time));
 
         // Mark the last frame as submitted.
         match surface.compositor.frame_submitted() {
@@ -2122,6 +2126,11 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            let window = niri
+                                .layout
+                                .focus_with_output()
+                                .filter(|(_, focused_output)| *focused_output == output)
+                                .map(|(mapped, _)| mapped.id());
                             let output_state = niri.output_state.get_mut(output).unwrap();
                             let new_state = RedrawState::WaitingForVBlank {
                                 redraw_needed: false,
@@ -2154,6 +2163,14 @@ impl Tty {
                                 .focused_commit
                                 .filter(|commit| output_state.queued_commit != Some(*commit));
                             output_state.queued_commit = niri.focused_commit;
+                            output_state.render_times.record_queued(QueuedFrame {
+                                window,
+                                commit: output_state.latched_commit,
+                                start: render_start.unwrap_or(render_begin),
+                                queued: get_monotonic_time(),
+                                delayed: render_start.is_some(),
+                                direct_scanout,
+                            });
                             if let Some(start) = render_start {
                                 let render_time = get_monotonic_time().saturating_sub(start);
                                 output_state.render_times.record(render_time);

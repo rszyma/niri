@@ -612,11 +612,13 @@ fn watch_render_times(
     // Labels change with the VRR state, so the width only grows to keep the columns aligned.
     let mut name_width = 0;
     let mut idle: HashSet<String> = HashSet::new();
+    let mut last_shown: HashMap<String, u64> = HashMap::new();
     if !json {
         println!("{RENDER_TIMES_LEGEND}");
     }
     loop {
         if json {
+            retain_new_frames(&mut times, &mut last_shown);
             let line = serde_json::to_string(&times).context("error formatting response")?;
             println!("{line}");
         } else {
@@ -697,6 +699,24 @@ Each line covers one second, times are in ms. An output with 5 frames or fewer i
                  VBlank which showed it
   latency saved  against starting each frame right after the VBlank before it
 ";
+
+/// Leaves out the frames of earlier replies, so that each frame is in one line only.
+///
+/// By their time and not their number, which starts again at 1 when the output reconnects or niri
+/// restarts.
+fn retain_new_frames(
+    times: &mut HashMap<String, OutputRenderTimes>,
+    last_shown: &mut HashMap<String, u64>,
+) {
+    for (name, t) in times {
+        if let Some(last) = last_shown.get(name) {
+            t.recent_frames.retain(|frame| frame.shown_us > *last);
+        }
+        if let Some(frame) = t.recent_frames.last() {
+            last_shown.insert(name.clone(), frame.shown_us);
+        }
+    }
+}
 
 /// Whether an output showed so few frames since `prev` that their times say little.
 fn is_render_idle(t: &OutputRenderTimes, prev: &OutputRenderTimes) -> bool {
@@ -1247,7 +1267,52 @@ mod tests {
             shown_lagged: frames,
             recent_shown_lag_us: Vec::new(),
             recent_us: Vec::new(),
+            recent_frames: Vec::new(),
+            content_commits: 0,
+            focused_window: None,
+            monotonic_us: 0,
+            unix_us: 0,
         }
+    }
+
+    #[test]
+    fn test_retain_new_frames() {
+        let mut last_shown = HashMap::new();
+        // Frames as (number, shown_us), and the numbers that are left of them.
+        let mut retain = |name: &str, frames: &[(u64, u64)]| -> Vec<u64> {
+            let mut t = render_times(0, 0);
+            t.recent_frames = frames
+                .iter()
+                .map(|&(number, shown_us)| niri_ipc::ShownFrame {
+                    number,
+                    window_id: None,
+                    ready_us: None,
+                    started_us: shown_us,
+                    queued_us: shown_us,
+                    shown_us,
+                    delayed: false,
+                    direct_scanout: false,
+                })
+                .collect();
+            let mut times = HashMap::from([(name.to_owned(), t)]);
+            retain_new_frames(&mut times, &mut last_shown);
+            times[name].recent_frames.iter().map(|f| f.number).collect()
+        };
+
+        assert_eq!(retain("DP-1", &[(1, 100), (2, 200)]), [1, 2]);
+        assert_eq!(retain("DP-1", &[(1, 100), (2, 200), (3, 300)]), [3]);
+        // Nothing new, then a frame after idling.
+        assert_eq!(retain("DP-1", &[(2, 200), (3, 300)]), [0; 0]);
+        assert_eq!(retain("DP-1", &[(4, 9000)]), [4]);
+        // Other outputs count on their own.
+        assert_eq!(retain("DP-2", &[(1, 150)]), [1]);
+        // After a restart of niri, the numbers start again, also when they pass the last one.
+        assert_eq!(retain("DP-1", &[(1, 9100), (2, 9200)]), [1, 2]);
+        assert_eq!(retain("DP-1", &[(1, 9100), (2, 9200), (3, 9300)]), [3]);
+        assert_eq!(
+            retain("DP-1", &[(1, 9400), (2, 9500), (3, 9600), (4, 9700)]),
+            [1, 2, 3, 4]
+        );
     }
 
     #[test]

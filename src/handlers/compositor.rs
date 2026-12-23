@@ -75,9 +75,10 @@ impl CompositorHandler for State {
             return;
         }
 
-        let focused = self.niri.layout.focus().map(|m| m.toplevel().wl_surface());
-        if focused == Some(&root_surface) {
-            self.niri.focused_commit = Some(get_monotonic_time());
+        let focused = self.niri.layout.focus();
+        if let Some(mapped) = focused.filter(|m| m.toplevel().wl_surface() == &root_surface) {
+            self.niri.focused_commit = Some((mapped.id(), get_monotonic_time()));
+            self.niri.focused_commits += 1;
         }
 
         if surface == &root_surface {
