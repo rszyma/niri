@@ -243,8 +243,12 @@ pub struct OutputRenderTimes {
     /// The focused window.
     #[serde(default)]
     pub focused_window: Option<FocusedWindow>,
+    /// Key and button presses which niri queued for the focused window in the last 1.5 seconds,
+    /// oldest first. The same for each output.
+    #[serde(default)]
+    pub recent_presses: Vec<InputPress>,
     /// The monotonic clock when these statistics were taken, in microseconds. The times in
-    /// `recent_frames` are on the same clock.
+    /// `recent_frames` and `recent_presses` are on the same clock.
     #[serde(default)]
     pub monotonic_us: u64,
     /// The Unix time when these statistics were taken, in microseconds.
@@ -276,6 +280,19 @@ pub struct ShownFrame {
     pub delayed: bool,
     /// Whether a client buffer went to the display without compositing.
     pub direct_scanout: bool,
+}
+
+/// When a key or a button was pressed, but not which one.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct InputPress {
+    /// Id of the window which got it.
+    pub window_id: u64,
+    /// When the kernel got it from the device, in microseconds of the monotonic clock.
+    pub pressed_us: u64,
+    /// When niri queued it for the window, in microseconds of the monotonic clock. niri sends it
+    /// at the end of the event loop iteration.
+    pub sent_us: u64,
 }
 
 /// The focused window in the render time statistics.

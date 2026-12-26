@@ -1270,6 +1270,7 @@ mod tests {
             recent_frames: Vec::new(),
             content_commits: 0,
             focused_window: None,
+            recent_presses: Vec::new(),
             monotonic_us: 0,
             unix_us: 0,
         }

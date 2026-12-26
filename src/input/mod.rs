@@ -806,6 +806,9 @@ impl State {
                 time,
                 mods_changed,
             );
+            if pressed {
+                self.niri.record_press(Duration::from_micros(time.micros()));
+            }
         } else if mods_changed {
             keyboard.advertise_modifier_state(self);
         }
@@ -3767,6 +3770,11 @@ impl State {
             },
         );
         pointer.frame(self);
+
+        if button_state == ButtonState::Pressed {
+            let time = Duration::from_micros(event.time().micros());
+            self.niri.record_press(time);
+        }
     }
 
     fn on_pointer_axis<I: InputBackend>(&mut self, event: I::PointerAxisEvent) {

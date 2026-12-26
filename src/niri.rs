@@ -284,6 +284,9 @@ pub struct Niri {
     /// Number of commits of focused windows, for `niri msg render-times`.
     pub focused_commits: u64,
 
+    /// Recent presses sent to the focused window, for `niri msg render-times`.
+    pub recent_presses: VecDeque<niri_ipc::InputPress>,
+
     /// Clients to notify about their blockers being cleared.
     pub blocker_cleared_tx: Sender<Client>,
     pub blocker_cleared_rx: Receiver<Client>,
@@ -1378,6 +1381,7 @@ impl RenderTimes {
             recent_frames: self.shown_frames.iter().copied().collect(),
             content_commits: 0,
             focused_window: None,
+            recent_presses: Vec::new(),
             monotonic_us: 0,
             unix_us: 0,
         }
@@ -1385,6 +1389,28 @@ impl RenderTimes {
 }
 
 impl Niri {
+    const PRESSES_WINDOW: Duration = Duration::from_millis(1500);
+    const MAX_PRESSES: usize = 256;
+
+    /// Records that a key or a button pressed at `time` was sent to the focused window, unless
+    /// something else has the focus.
+    pub fn record_press(&mut self, time: Duration) {
+        if !matches!(self.keyboard_focus, KeyboardFocus::Layout { .. }) {
+            return;
+        }
+        let Some(mapped) = self.layout.focus() else {
+            return;
+        };
+        if self.recent_presses.len() == Self::MAX_PRESSES {
+            self.recent_presses.pop_front();
+        }
+        self.recent_presses.push_back(niri_ipc::InputPress {
+            window_id: mapped.id().get(),
+            pressed_us: time.as_micros() as u64,
+            sent_us: get_monotonic_time().as_micros() as u64,
+        });
+    }
+
     pub fn ipc_render_times(&self) -> HashMap<String, niri_ipc::OutputRenderTimes> {
         let max_render_time = self.config.borrow().debug.max_render_time;
         let focused_window = self.layout.focus().map(|mapped| niri_ipc::FocusedWindow {
@@ -1392,6 +1418,13 @@ impl Niri {
             app_id: with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone()),
         });
         let monotonic_us = get_monotonic_time().as_micros() as u64;
+        let oldest = monotonic_us.saturating_sub(Self::PRESSES_WINDOW.as_micros() as u64);
+        let recent_presses: Vec<_> = self
+            .recent_presses
+            .iter()
+            .filter(|press| press.sent_us >= oldest)
+            .copied()
+            .collect();
         let unix_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_micros() as u64);
@@ -1401,6 +1434,7 @@ impl Niri {
                 let times = niri_ipc::OutputRenderTimes {
                     content_commits: self.focused_commits,
                     focused_window: focused_window.clone(),
+                    recent_presses: recent_presses.clone(),
                     monotonic_us,
                     unix_us,
                     ..state.render_times.ipc(max_render_time, &state.frame_clock)
@@ -3818,6 +3852,7 @@ impl Niri {
             dmabuf_pre_commit_hook: HashMap::new(),
             focused_commit: None,
             focused_commits: 0,
+            recent_presses: VecDeque::new(),
             blocker_cleared_tx,
             blocker_cleared_rx,
             monitors_active: true,

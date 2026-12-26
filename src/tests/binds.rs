@@ -2473,3 +2473,23 @@ fn redundant_modifier_binds() {
         run("binds { Alt+Alt+Q { release { close-window; }; }; }", input)
     );
 }
+
+#[test]
+fn presses_sent_to_the_window_are_recorded() {
+    let c = "binds { Mod+Q { close-window; }; }";
+    let (mut f, id, surface) = set_up(c);
+
+    // Not the bind, which the window does not get, and no releases.
+    run_f(&mut f, id, &surface, "+LatA -LatA +LWIN +LatQ -LatQ -LWIN");
+    run_f(&mut f, id, &surface, "+MouseLeft -MouseLeft");
+
+    let window = f.niri().layout.focus().unwrap().id().get();
+    let times = f.niri().ipc_render_times();
+    let times = times.values().next().unwrap();
+    let presses = &times.recent_presses;
+    // A, Super and the mouse button.
+    assert_eq!(presses.len(), 3);
+    assert!(presses.iter().all(|press| press.window_id == window));
+    assert!(presses.is_sorted_by_key(|press| press.sent_us));
+    assert!(presses.last().unwrap().sent_us <= times.monotonic_us);
+}
