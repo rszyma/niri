@@ -55,6 +55,7 @@ window-rule {
     block-out-from "screencast"
     // block-out-from "screen-capture"
     // block-out-from "screen-capture" kind="hide"
+    allow-tearing true
     variable-refresh-rate true
     default-column-display "tabbed"
     default-floating-position x=100 y=200 relative-to="bottom-left"
@@ -699,6 +700,41 @@ window-rule {
     opacity 0.95
 }
 ```
+
+#### `allow-tearing`
+
+<sup>Since: next release</sup>
+
+Show new frames of this window at once, instead of at the next VBlank.
+This gives the lowest latency for games that draw many more frames than the refresh rate, but the picture tears: the parts above and below a horizontal line come from different frames.
+
+- `true`: tear, whether the window asks for it or not.
+- `"client-hint"`: tear only while the window asks for it through the `wp-tearing-control-v1` protocol, as Vulkan games can do when VSync is off in their settings.
+- `false`: never tear, even if the window asks for it. This is the default.
+
+```kdl
+// Tear in osu!.
+window-rule {
+    match app-id="^osu!$"
+
+    allow-tearing true
+}
+```
+
+The window only tears while it is fullscreen, niri shows its buffer directly on the display (direct scanout), and nothing else is visible on that output.
+As soon as something is above it, such as the mouse cursor, a notification or a pop-up, frames wait for the VBlank again, until it is gone.
+
+Tearing needs a driver with async page flips for atomic modesetting, and Linux 6.11 or newer.
+The driver can still refuse them, for example for some buffer formats.
+Then the frame is shown at the next VBlank, niri logs a warning, and it tries to tear again a second later, or after a longer pause when that keeps happening.
+
+While the window tears, frame callbacks come as fast as the display takes new frames, so a game with VSync on can draw faster than the refresh rate.
+The `max-render-time` debug option has no effect in that time, and works as before once the window stops tearing.
+With variable refresh rate, frames that come slower than the highest refresh rate of the display usually do not tear.
+
+niri offers the `wp-tearing-control-v1` protocol to clients that start after the config has a rule with `true` or `"client-hint"`.
+
+`niri msg render-times` shows how many frames were torn in each second.
 
 #### `variable-refresh-rate`
 
