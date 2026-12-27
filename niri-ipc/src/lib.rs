@@ -216,6 +216,14 @@ pub struct OutputRenderTimes {
     /// commit deadline of the next VBlank to show the newest content then.
     #[serde(default)]
     pub held: u64,
+    /// Whether the last shown frame tore: it went to the display at once, without waiting for the
+    /// VBlank. It stays while no new frame is shown.
+    #[serde(default)]
+    pub tearing: bool,
+    /// Number of torn frames shown since niri started. The render times and misses leave them
+    /// out.
+    #[serde(default)]
+    pub torn: u64,
     /// Recent missed VBlanks, oldest first.
     pub misses: Vec<RenderMiss>,
     /// Number of presented frames with a content age since niri started.
@@ -272,14 +280,17 @@ pub struct ShownFrame {
     /// When niri queued the frame for the display. If `delayed`, niri waited for its GPU work
     /// before that.
     pub queued_us: u64,
-    /// The VBlank which showed the frame: the time that clients get from the presentation-time
-    /// protocol.
+    /// The VBlank which showed the frame, or for a torn frame, when its flip was done: the time
+    /// that clients get from the presentation-time protocol.
     pub shown_us: u64,
     /// Whether niri scheduled the redraw after the last VBlank, normally with the render delay,
     /// instead of redrawing at once, such as for a client commit.
     pub delayed: bool,
     /// Whether a client buffer went to the display without compositing.
     pub direct_scanout: bool,
+    /// Whether the frame went to the display at once, without waiting for the VBlank.
+    #[serde(default)]
+    pub torn: bool,
 }
 
 /// When a key or a button was pressed, but not which one.

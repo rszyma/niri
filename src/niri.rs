@@ -612,6 +612,7 @@ impl OutputState {
     pub fn frame_shown(&mut self, time: Duration, torn: bool) -> Duration {
         self.tearing = torn;
         if torn {
+            self.render_times.torn += 1;
             self.frame_clock.forget_last_presentation();
             Duration::ZERO
         } else {
@@ -645,6 +646,8 @@ pub struct RenderTimes {
     dropped: u64,
     /// Number of redraws too late for their VBlank, held for the next one.
     held: u64,
+    /// Number of frames shown without waiting for the VBlank.
+    torn: u64,
     /// When recent redraws that a commit started were queued, and how long they took.
     commit_redraws: VecDeque<(Duration, Duration)>,
     /// The measured frame waiting to be presented.
@@ -704,6 +707,8 @@ pub struct QueuedFrame {
     /// Whether the redraw started from the render delay.
     pub delayed: bool,
     pub direct_scanout: bool,
+    /// Whether the frame is shown without waiting for the VBlank.
+    pub torn: bool,
 }
 
 /// A measured frame, kept in case it misses its VBlank.
@@ -986,7 +991,8 @@ impl RenderTimes {
     /// How long shown frames are kept: longer than the second between two requests of
     /// `niri msg render-times`.
     const SHOWN_FRAMES_WINDOW: Duration = Duration::from_millis(1500);
-    const MAX_SHOWN_FRAMES: usize = 1024;
+    /// Enough for the window with a window tearing at over 1000 FPS.
+    const MAX_SHOWN_FRAMES: usize = 2048;
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
@@ -1055,6 +1061,7 @@ impl RenderTimes {
             not_presented: self.not_presented,
             dropped: self.dropped,
             held: self.held,
+            torn: self.torn,
             misses: std::mem::take(&mut self.misses),
             content_aged: self.content_aged,
             vblank_gapped: self.vblank_gapped,
@@ -1309,6 +1316,7 @@ impl RenderTimes {
             shown_us: us(now),
             delayed: frame.delayed,
             direct_scanout: frame.direct_scanout,
+            torn: frame.torn,
         });
     }
 
@@ -1389,6 +1397,8 @@ impl RenderTimes {
             not_presented: self.not_presented,
             dropped: self.dropped,
             held: self.held,
+            tearing: false,
+            torn: self.torn,
             content_aged: self.content_aged,
             recent_content_age_us: self.content_ages.iter().copied().map(us).collect(),
             vblank_gapped: self.vblank_gapped,
@@ -1462,6 +1472,7 @@ impl Niri {
             .iter()
             .map(|(output, state)| {
                 let times = niri_ipc::OutputRenderTimes {
+                    tearing: state.tearing,
                     content_commits: self.focused_commits,
                     focused_window: focused_window.clone(),
                     recent_presses: recent_presses.clone(),
@@ -9261,6 +9272,7 @@ mod render_times_tests {
                 queued: at + ms(2.1),
                 delayed: true,
                 direct_scanout: true,
+                torn: false,
             });
         };
 
@@ -9277,6 +9289,7 @@ mod render_times_tests {
                 shown_us: 1_003_200,
                 delayed: true,
                 direct_scanout: true,
+                torn: false,
             })
         );
 
@@ -9303,6 +9316,7 @@ mod render_times_tests {
             queued: ms(1002.1),
             delayed: true,
             direct_scanout: false,
+            torn: false,
         });
         times.record_shown(Some(ms(1003.2)));
         let frame = times.shown_frames.back().unwrap();

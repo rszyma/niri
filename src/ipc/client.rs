@@ -876,12 +876,16 @@ fn format_render_times(
     prev: &OutputRenderTimes,
 ) -> (String, Vec<String>) {
     let ms = |us: u64| us as f64 / 1000.;
+    let since = |now: u64, then: fn(&OutputRenderTimes) -> u64| now.saturating_sub(then(prev));
+    let torn = since(t.torn, |p| p.torn);
+
     if t.budget_us.is_none() {
-        let line = format!("{name:name_width$} max-render-time is 0, nothing measured");
+        let mut line = format!("{name:name_width$} max-render-time is 0, nothing measured");
+        if torn > 0 {
+            line.push_str(&format!(", {torn} torn"));
+        }
         return (line, Vec::new());
     }
-
-    let since = |now: u64, then: fn(&OutputRenderTimes) -> u64| now.saturating_sub(then(prev));
 
     // Stock niri composites right after the VBlank, a refresh before the frame is shown.
     // Late frames that delayed their VBlank or missed it save that much less.
@@ -939,6 +943,9 @@ fn format_render_times(
     let mut notes = Vec::new();
     if let Some(change) = gap_change.filter(|change| t.vrr && !t.vrr_fixed && *change > 0) {
         notes.push(format!("refresh varied by {:.2}", ms(change)));
+    }
+    if torn > 0 {
+        notes.push(format!("{torn} torn, shown at once"));
     }
     if dropped > 0 {
         notes.push(format!("{dropped} dropped, done too late"));
@@ -1259,6 +1266,8 @@ mod tests {
             not_presented: 0,
             dropped: 0,
             held: 0,
+            tearing: false,
+            torn: 0,
             misses: Vec::new(),
             content_aged: frames,
             recent_content_age_us: Vec::new(),
@@ -1293,6 +1302,7 @@ mod tests {
                     shown_us,
                     delayed: false,
                     direct_scanout: false,
+                    torn: false,
                 })
                 .collect();
             let mut times = HashMap::from([(name.to_owned(), t)]);

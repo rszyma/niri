@@ -2235,6 +2235,9 @@ impl Tty {
                                 );
                             }
 
+                            let torn = drm_compositor.pending_frame().is_some_and(|frame| {
+                                frame.presentation_mode == PresentationMode::Async
+                            });
                             let window = niri
                                 .layout
                                 .focus_with_output()
@@ -2279,6 +2282,7 @@ impl Tty {
                                 queued: get_monotonic_time(),
                                 delayed: render_start.is_some(),
                                 direct_scanout,
+                                torn,
                             });
                             if let Some(start) = render_start {
                                 let render_time = get_monotonic_time().saturating_sub(start);
