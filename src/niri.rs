@@ -16,7 +16,7 @@ use calloop::futures::Scheduler;
 use niri_config::debug::{MaxRenderTime, PreviewRender};
 use niri_config::input::XkbFile;
 use niri_config::output::MaxBpc;
-use niri_config::window_rule::VrrRule;
+use niri_config::window_rule::{TearingRule, VrrRule};
 use niri_config::{
     Bind, Config, FloatOrInt, Key, Modifiers, OutputName, TrackLayout, WarpMouseToFocusMode,
     WorkspaceReference, Xkb,
@@ -32,7 +32,7 @@ use smithay::backend::renderer::element::utils::{
 };
 use smithay::backend::renderer::element::{
     default_primary_scanout_output_compare, Element, Id, Kind, PrimaryScanoutOutput, RenderElement,
-    RenderElementStates,
+    RenderElementPresentationState, RenderElementStates,
 };
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::Color32F;
@@ -62,6 +62,7 @@ use smithay::reexports::calloop::{
     Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
 };
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::PresentationHint;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
 use smithay::reexports::wayland_protocols_misc::server_decoration as _server_decoration;
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
@@ -113,7 +114,7 @@ use smithay::wayland::shm::ShmState;
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::tablet_manager::TabletManagerState;
-use smithay::wayland::tearing_control::TearingControlState;
+use smithay::wayland::tearing_control::{TearingControlState, TearingControlSurfaceCachedState};
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
@@ -360,7 +361,9 @@ pub struct Niri {
     pub popups: PopupManager,
     pub popup_grab: Option<PopupGrabState>,
     pub presentation_state: PresentationState,
-    pub tearing_control_state: TearingControlState,
+    /// `None` until a window rule allows tearing. Clients pick other present modes with it, such
+    /// as Vulkan's IMMEDIATE, so it is not offered while nothing can tear.
+    pub tearing_control_state: Option<TearingControlState>,
     pub security_context_state: SecurityContextState,
     pub gamma_control_manager_state: GammaControlManagerState,
     pub activation_state: XdgActivationState,
@@ -585,6 +588,8 @@ pub struct OutputState {
     /// Whether the last VBlank came about a refresh after the one before, so that frames
     /// targeting the next one say something about the margin.
     pub steady_vblank: bool,
+    /// Whether the last frame was shown with an async flip, without waiting for the VBlank.
+    pub tearing: bool,
     pub render_times: RenderTimes,
     /// Solid color buffer for the backdrop that we use instead of clearing to avoid damage
     /// tracking issues and make screenshots easier.
@@ -596,6 +601,24 @@ pub struct OutputState {
     screen_transition: Option<ScreenTransition>,
     /// Damage tracker used for the debug damage visualization.
     pub debug_damage_tracker: OutputDamageTracker,
+}
+
+impl OutputState {
+    /// Records that a frame was shown at `time`. Returns the VBlank to schedule the next redraw
+    /// after, or zero when there is none to wait for.
+    ///
+    /// A torn frame is shown between VBlanks, so its time says nothing about the next one, and the
+    /// next redraw goes out at once.
+    pub fn frame_shown(&mut self, time: Duration, torn: bool) -> Duration {
+        self.tearing = torn;
+        if torn {
+            self.frame_clock.forget_last_presentation();
+            Duration::ZERO
+        } else {
+            self.frame_clock.presented(time);
+            time
+        }
+    }
 }
 
 /// Recent render times of an output, for the adaptive render delay.
@@ -1253,6 +1276,11 @@ impl RenderTimes {
     /// Keeps the steps of the frame just queued until it is shown.
     pub fn record_queued(&mut self, frame: QueuedFrame) {
         self.queued_frame = Some(frame);
+    }
+
+    /// The frame waiting to be shown.
+    pub fn queued_frame(&self) -> Option<QueuedFrame> {
+        self.queued_frame
     }
 
     /// Records that the queued frame was shown at `now`, or forgets it without a presentation time.
@@ -2882,6 +2910,11 @@ impl State {
         }
 
         if window_rules_changed {
+            let niri = &mut self.niri;
+            if niri.tearing_control_state.is_none() && allows_tearing(&niri.config.borrow()) {
+                niri.tearing_control_state =
+                    Some(TearingControlState::new::<State>(&niri.display_handle));
+            }
             self.niri.recompute_window_rules();
         }
 
@@ -3624,7 +3657,8 @@ impl Niri {
         );
         let presentation_state =
             PresentationState::new::<State>(&display_handle, Monotonic::ID as u32);
-        let tearing_control_state = TearingControlState::new::<State>(&display_handle);
+        let tearing_control_state =
+            allows_tearing(&config_).then(|| TearingControlState::new::<State>(&display_handle));
         let security_context_state =
             SecurityContextState::new::<State, _>(&display_handle, client_is_unrestricted);
 
@@ -4255,6 +4289,7 @@ impl Niri {
             latched_commit: None,
             queued_commit: None,
             steady_vblank: true,
+            tearing: false,
             render_times: RenderTimes::default(),
             backdrop_buffer: SolidColorBuffer::new(size, backdrop_color),
             xray: Xray::new(),
@@ -6457,11 +6492,11 @@ impl Niri {
         let needs_redraw = output_state.unfinished_animations_remain
             || mem::take(&mut output_state.redraw_after_drop);
         // With VRR, no VBlank happened here: the display waits for the next frame, so a render
-        // delay would only hold it back.
+        // delay would only hold it back. After a torn frame, the VBlanks are not known.
         let vblank = output_state
             .frame_clock
             .refresh_interval()
-            .filter(|_| !output_state.frame_clock.vrr())
+            .filter(|_| !output_state.frame_clock.vrr() && !output_state.tearing)
             .map(|refresh| {
                 output_state
                     .frame_clock
@@ -6615,6 +6650,35 @@ impl Niri {
             });
 
         backend.set_output_on_demand_vrr(self, output, current);
+    }
+
+    /// Whether `output` shows a fullscreen window in direct scanout, going by the states of the
+    /// frame just rendered, which may tear.
+    pub fn may_tear(&self, output: &Output, render_element_states: &RenderElementStates) -> bool {
+        let Some(mapped) = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|mon| mon.fullscreen_window_above_top_layer())
+        else {
+            return false;
+        };
+        let rule = mapped.rules().allow_tearing.unwrap_or(TearingRule::Off);
+        if rule == TearingRule::Off {
+            return false;
+        }
+
+        let mut may_tear = false;
+        mapped.window.with_surfaces(|surface, states| {
+            let zero_copy = render_element_states
+                .element_render_state(surface)
+                .is_some_and(|state| {
+                    state.presentation_state == RenderElementPresentationState::ZeroCopy
+                });
+            if zero_copy {
+                may_tear |= rule == TearingRule::On || has_async_hint(states);
+            }
+        });
+        may_tear
     }
 
     pub fn update_primary_scanout_output(
@@ -9082,6 +9146,22 @@ fn scale_relocate_crop<E: Element>(
     let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
     let elem = RelocateRenderElement::from_element(elem, ws_geo.loc, Relocate::Relative);
     CropRenderElement::from_element(elem, output_scale, ws_geo)
+}
+
+/// Whether any window rule can make a window tear.
+fn allows_tearing(config: &Config) -> bool {
+    config
+        .window_rules
+        .iter()
+        .any(|rule| rule.allow_tearing.is_some_and(|x| x != TearingRule::Off))
+}
+
+/// Whether the client asked for async presentation of this surface with `wp-tearing-control-v1`.
+fn has_async_hint(states: &SurfaceData) -> bool {
+    let mut state = states
+        .cached_state
+        .get::<TearingControlSurfaceCachedState>();
+    *state.current().presentation_hint() == PresentationHint::Async
 }
 
 /// How long to wait after a VBlank before redrawing, so that the redraw starts

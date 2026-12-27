@@ -13,6 +13,8 @@ use single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSingle
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1;
 use smithay::reexports::wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1};
 use smithay::reexports::wayland_protocols::wp::single_pixel_buffer;
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_manager_v1::WpTearingControlManagerV1;
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::WpTearingControlV1;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use smithay::reexports::wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use smithay::reexports::wayland_protocols::xdg::shell::client::xdg_surface::{self, XdgSurface};
@@ -65,6 +67,7 @@ pub struct State {
     pub virtual_pointer: Option<ZwlrVirtualPointerV1>,
     pub spbm: Option<WpSinglePixelBufferManagerV1>,
     pub viewporter: Option<WpViewporter>,
+    pub tearing_control: Option<WpTearingControlManagerV1>,
     pub ksim: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
 
     pub windows: Vec<Window>,
@@ -266,6 +269,7 @@ impl Client {
             virtual_pointer: None,
             spbm: None,
             viewporter: None,
+            tearing_control: None,
             ksim: None,
             windows: Vec::new(),
             layers: Vec::new(),
@@ -669,6 +673,9 @@ impl Dispatch<WlRegistry, ()> for State {
                 } else if interface == WpViewporter::interface().name {
                     let version = min(version, WpViewporter::interface().version);
                     state.viewporter = Some(registry.bind(name, version, qh, ()));
+                } else if interface == WpTearingControlManagerV1::interface().name {
+                    let version = min(version, WpTearingControlManagerV1::interface().version);
+                    state.tearing_control = Some(registry.bind(name, version, qh, ()));
                 } else if interface == WlOutput::interface().name {
                     let version = min(version, WlOutput::interface().version);
                     let output = registry.bind(name, version, qh, ());
@@ -1039,6 +1046,32 @@ impl Dispatch<WpViewport, ()> for State {
         _state: &mut Self,
         _proxy: &WpViewport,
         _event: <WpViewport as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<WpTearingControlManagerV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpTearingControlManagerV1,
+        _event: <WpTearingControlManagerV1 as wayland_client::Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qhandle: &QueueHandle<Self>,
+    ) {
+        unreachable!()
+    }
+}
+
+impl Dispatch<WpTearingControlV1, ()> for State {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpTearingControlV1,
+        _event: <WpTearingControlV1 as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qhandle: &QueueHandle<Self>,

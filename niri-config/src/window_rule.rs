@@ -71,7 +71,7 @@ pub struct WindowRule {
     #[knuffel(child)]
     pub block_out_from: Option<BlockOutFrom>,
     #[knuffel(child, unwrap(argument))]
-    pub allow_tearing: Option<bool>,
+    pub allow_tearing: Option<TearingRule>,
     #[knuffel(child, unwrap(argument))]
     pub variable_refresh_rate: Option<VrrRule>,
     #[knuffel(child, unwrap(argument, str))]
@@ -100,6 +100,16 @@ pub enum VrrRule {
     On,
     /// Enable VRR when the window is the current fullscreen window.
     FullscreenOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TearingRule {
+    /// Never tear.
+    Off,
+    /// Tear whenever the window is fullscreen and scanned out directly.
+    On,
+    /// Like `On`, but only while the window asks for it with `wp-tearing-control-v1`.
+    ClientHint,
 }
 
 /// Rules for popup surfaces.
@@ -219,6 +229,44 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for VrrRule {
                 found: Some((**typ).clone()),
                 expected: knuffel::errors::ExpectedType::no_type(),
                 rust_type: stringify!(VrrRule),
+            });
+        }
+    }
+}
+
+impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for TearingRule {
+    fn raw_decode(
+        val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
+        _ctx: &mut knuffel::decode::Context<S>,
+    ) -> Result<TearingRule, DecodeError<S>> {
+        const ERROR: &str = "expected `true`, `\"client-hint\"`, or `false`";
+        match &**val {
+            knuffel::ast::Literal::Bool(b) => Ok(if *b {
+                TearingRule::On
+            } else {
+                TearingRule::Off
+            }),
+            knuffel::ast::Literal::String(s) => match &s[..] {
+                // Also accept bool strings to reduce confusion.
+                "true" => Ok(TearingRule::On),
+                "false" => Ok(TearingRule::Off),
+                "client-hint" => Ok(TearingRule::ClientHint),
+                _ => Err(DecodeError::conversion(val, ERROR)),
+            },
+            _ => Err(DecodeError::conversion(val, ERROR)),
+        }
+    }
+
+    fn type_check(
+        type_name: &Option<knuffel::span::Spanned<knuffel::ast::TypeName, S>>,
+        ctx: &mut knuffel::decode::Context<S>,
+    ) {
+        if let Some(typ) = type_name {
+            ctx.emit_error(DecodeError::TypeName {
+                span: typ.span().clone(),
+                found: Some((**typ).clone()),
+                expected: knuffel::errors::ExpectedType::no_type(),
+                rust_type: stringify!(TearingRule),
             });
         }
     }

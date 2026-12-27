@@ -380,6 +380,7 @@ struct TtyOutputState {
 struct Surface {
     name: OutputName,
     compositor: GbmDrmCompositor,
+    async_flips: AsyncFlips,
     connector: connector::Handle,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
@@ -394,6 +395,48 @@ struct Surface {
     /// Plot name for the presentation misprediction plot.
     presentation_misprediction_plot_name: tracy_client::PlotName,
     sequence_delta_plot_name: tracy_client::PlotName,
+}
+
+/// When to try async page flips again after the driver refused one.
+///
+/// The reason can be permanent, such as a buffer format, or pass with the next buffer. So the
+/// pause grows while refusals keep coming, and meanwhile frames take the normal path.
+#[derive(Debug)]
+struct AsyncFlips {
+    supported: bool,
+    refused_at: Option<Duration>,
+    pause: Duration,
+}
+
+impl AsyncFlips {
+    const MIN_PAUSE: Duration = Duration::from_secs(1);
+    const MAX_PAUSE: Duration = Duration::from_secs(64);
+
+    fn new(supported: bool) -> Self {
+        Self {
+            supported,
+            refused_at: None,
+            pause: Duration::ZERO,
+        }
+    }
+
+    fn allowed(&self, now: Duration) -> bool {
+        self.supported && self.refused_at.is_none_or(|at| now >= at + self.pause)
+    }
+
+    /// Records that the driver refused an async flip. Returns how long to pause them.
+    fn refused(&mut self, now: Duration) -> Duration {
+        let repeated = self
+            .refused_at
+            .replace(now)
+            .is_some_and(|at| now < at + self.pause + Self::MAX_PAUSE);
+        self.pause = if repeated {
+            (self.pause * 2).min(Self::MAX_PAUSE)
+        } else {
+            Self::MIN_PAUSE
+        };
+        self.pause
+    }
 }
 
 pub struct SurfaceDmabufFeedback {
@@ -1570,10 +1613,14 @@ impl Tty {
         let sequence_delta_plot_name =
             tracy_client::PlotName::new_leak(format!("{connector_name} sequence delta"));
 
+        let async_flips = AsyncFlips::new(compositor.surface().supports_async_page_flips());
+        debug!("async page flips supported: {}", async_flips.supported);
+
         let surface = Surface {
             name: output_name,
             connector: connector.handle(),
             compositor,
+            async_flips,
             dmabuf_feedback,
             gamma_props,
             pending_gamma_change: None,
@@ -1749,6 +1796,17 @@ impl Tty {
 
         let refresh_interval = output_state.frame_clock.refresh_interval();
 
+        let torn = surface
+            .compositor
+            .pending_frame()
+            .is_some_and(|frame| frame.presentation_mode == PresentationMode::Async);
+        let torn_frame = output_state.render_times.queued_frame().filter(|_| torn);
+        // For an async flip, drivers can report the time of the VBlank before it, as amdgpu does.
+        let (presentation_time, hw_clock) = match torn_frame {
+            Some(frame) if presentation_time < frame.queued => (now, false),
+            _ => (presentation_time, !presentation_time.is_zero()),
+        };
+
         if let Some((_, commit)) = output_state.latched_commit.take() {
             if !presentation_time.is_zero() {
                 let age = presentation_time.saturating_sub(commit);
@@ -1784,7 +1842,7 @@ impl Tty {
         }
 
         if let (false, Some(last)) = (
-            presentation_time.is_zero(),
+            presentation_time.is_zero() || torn,
             output_state.frame_clock.last_presentation_time(),
         ) {
             output_state
@@ -1811,12 +1869,7 @@ impl Tty {
             presentation_time
         };
 
-        let presentation_mode = surface
-            .compositor
-            .pending_frame()
-            .map(|frame| frame.presentation_mode);
-
-        if presentation_mode != Some(PresentationMode::Async)
+        if !torn
             && output_state
                 .vblank_throttle
                 .throttle(refresh_interval, time, move |state| {
@@ -1866,7 +1919,7 @@ impl Tty {
 
         // Mark the last frame as submitted.
         match surface.compositor.frame_submitted() {
-            Ok((mut feedback, deadline_feedbacks, target_presentation_time)) => {
+            Ok((mut feedback, mut deadline_feedbacks, target_presentation_time)) => {
                 let refresh = match refresh_interval {
                     Some(refresh) => {
                         if output_state.frame_clock.vrr() {
@@ -1882,12 +1935,18 @@ impl Tty {
                 let seq = meta.sequence as u64;
                 let mut flags = wp_presentation_feedback::Kind::HwCompletion;
 
-                if presentation_mode != Some(PresentationMode::Async) {
+                if !torn {
                     flags.insert(wp_presentation_feedback::Kind::Vsync);
                 }
 
-                if !presentation_time.is_zero() {
+                if hw_clock {
                     flags.insert(wp_presentation_feedback::Kind::HwClock);
+                }
+
+                // A torn frame has no VBlank to be in time for: a commit only had to come before
+                // the redraw.
+                if let Some(frame) = torn_frame {
+                    deadline_feedbacks.set_deadline(time.saturating_sub(frame.start));
                 }
 
                 // Before the presented events, as xx_presentation_deadline_v1 says.
@@ -1917,7 +1976,11 @@ impl Tty {
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
-        output_state.frame_clock.presented(presentation_time);
+        if output_state.tearing != torn {
+            let what = if torn { "started" } else { "stopped" };
+            debug!("{name}: tearing {what}");
+        }
+        let vblank_time = output_state.frame_shown(presentation_time, torn);
 
         let needs_redraw = redraw_needed || output_state.unfinished_animations_remain;
         if needs_redraw {
@@ -1928,7 +1991,7 @@ impl Tty {
         }
 
         let monitors_active = niri.monitors_active && self.is_active();
-        niri.schedule_after_vblank(&output, presentation_time, needs_redraw, monitors_active);
+        niri.schedule_after_vblank(&output, vblank_time, needs_redraw, monitors_active);
     }
 
     pub fn seat_name(&self) -> String {
@@ -2097,6 +2160,22 @@ impl Tty {
                 }
 
                 let now = get_monotonic_time();
+
+                // An async flip can only change the primary plane.
+                let tear = direct_scanout
+                    && res.cursor_element.is_none()
+                    && res.overlay_elements.is_empty()
+                    && niri.may_tear(output, &res.states)
+                    && surface.async_flips.allowed(now);
+                if tear {
+                    if drm_compositor.async_flip_failed() {
+                        drm_compositor.retry_async_flip();
+                    }
+                    drm_compositor.set_next_frame_presentation_mode(PresentationMode::Async);
+                }
+                // No VBlank to be in time for, so there is nothing to measure or to drop.
+                let render_start = render_start.filter(|_| !tear);
+
                 let output_state = niri.output_state.get_mut(output).unwrap();
                 if let Some(start) = render_start.filter(|_| {
                     !res.is_empty
@@ -2131,10 +2210,12 @@ impl Tty {
                             let now = get_monotonic_time();
                             let times =
                                 &mut niri.output_state.get_mut(output).unwrap().render_times;
-                            times.record_commit_redraw(now, now.saturating_sub(render_begin));
-                            times.commit_deadline(
-                                times.slowest_commit_redraw(now).unwrap_or_default(),
-                            )
+                            let redraw = now.saturating_sub(render_begin);
+                            if !tear {
+                                times.record_commit_redraw(now, redraw);
+                            }
+                            times
+                                .commit_deadline(times.slowest_commit_redraw(now).unwrap_or(redraw))
                         }
                     });
                     let data = (
@@ -2145,6 +2226,15 @@ impl Tty {
 
                     match drm_compositor.queue_frame(data) {
                         Ok(()) => {
+                            if tear && drm_compositor.async_flip_failed() {
+                                let pause = surface.async_flips.refused(now);
+                                warn!(
+                                    "{}: the driver refused an async page flip, \
+                                     not tearing for {pause:?}",
+                                    surface.name.connector,
+                                );
+                            }
+
                             let window = niri
                                 .layout
                                 .focus_with_output()
@@ -3867,8 +3957,33 @@ mod tests {
     use niri_ipc::{HSyncPolarity, VSyncPolarity};
 
     use crate::backend::tty::{
-        calculate_drm_mode_from_modeline, calculate_mode_cvt, vblank_durations,
+        calculate_drm_mode_from_modeline, calculate_mode_cvt, vblank_durations, AsyncFlips,
     };
+
+    #[test]
+    fn async_flips_pause_longer_while_refused() {
+        let secs = Duration::from_secs;
+        assert!(!AsyncFlips::new(false).allowed(secs(10)));
+
+        let mut flips = AsyncFlips::new(true);
+        assert!(flips.allowed(secs(10)));
+        assert_eq!(flips.refused(secs(10)), secs(1));
+        assert!(!flips.allowed(Duration::from_millis(10_999)));
+        assert!(flips.allowed(secs(11)));
+        assert_eq!(flips.refused(secs(11)), secs(2));
+        assert!(!flips.allowed(secs(12)));
+
+        let mut now = secs(13);
+        for _ in 0..10 {
+            now += flips.refused(now);
+            assert!(flips.allowed(now));
+        }
+        assert_eq!(flips.refused(now), AsyncFlips::MAX_PAUSE);
+
+        // A refusal long after the last one starts over.
+        now += AsyncFlips::MAX_PAUSE * 2;
+        assert_eq!(flips.refused(now), AsyncFlips::MIN_PAUSE);
+    }
 
     #[test]
     fn test_vblank_durations() {

@@ -1,7 +1,7 @@
 use std::cmp::{max, min};
 
 use niri_config::utils::MergeWith as _;
-use niri_config::window_rule::{Match, OnXdgActivate, VrrRule, WindowRule};
+use niri_config::window_rule::{Match, OnXdgActivate, TearingRule, VrrRule, WindowRule};
 use niri_config::{
     BackgroundEffect, BlockOutFrom, BorderRule, CornerRadius, FloatingPosition, PresetSize,
     ResolvedPopupsRules, ShadowRule, TabIndicatorRule,
@@ -117,8 +117,8 @@ pub struct ResolvedWindowRules {
     /// Whether to block out this window from certain render targets.
     pub block_out_from: Option<BlockOutFrom>,
 
-    /// Whether to enable screen tearing on this window's primary output.
-    pub allow_tearing: Option<bool>,
+    /// Whether this window may tear while it is fullscreen and scanned out directly.
+    pub allow_tearing: Option<TearingRule>,
 
     /// Whether to enable VRR on this window's primary output if it is on-demand.
     pub variable_refresh_rate: Option<VrrRule>,

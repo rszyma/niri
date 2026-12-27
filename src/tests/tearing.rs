@@ -1,0 +1,159 @@
+use std::time::Duration;
+
+use niri_config::Config;
+use smithay::backend::renderer::element::{
+    Id, RenderElementPresentationState, RenderElementState, RenderElementStates,
+};
+use smithay::reexports::wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::PresentationHint;
+use smithay::wayland::seat::WaylandFocus as _;
+
+use super::*;
+use crate::frame_clock::FrameClock;
+use crate::niri::RedrawState;
+use crate::utils::get_monotonic_time;
+
+const ZERO_COPY: RenderElementPresentationState = RenderElementPresentationState::ZeroCopy;
+const RENDERED: RenderElementPresentationState =
+    RenderElementPresentationState::Rendering { reason: None };
+
+fn parse(config: &str) -> Config {
+    Config::parse_mem(config).unwrap()
+}
+
+/// Whether a window under `rule` may tear when its surface has the given state.
+fn may_tear(
+    rule: &str,
+    hint: Option<PresentationHint>,
+    fullscreen: bool,
+    presentation_state: RenderElementPresentationState,
+) -> bool {
+    // The second rule only makes the protocol available, whatever the first one is.
+    let config = format!(
+        "window-rule {{ {rule}; }}\n\
+         window-rule {{ match app-id=\"^other$\"; allow-tearing true; }}"
+    );
+    let mut f = Fixture::with_config(parse(&config));
+    f.add_output(1, (1920, 1080));
+
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    if fullscreen {
+        window.set_fullscreen(None);
+    }
+    window.commit();
+    f.roundtrip(id);
+
+    if let Some(hint) = hint {
+        let state = &f.client(id).state;
+        let manager = state.tearing_control.as_ref().unwrap();
+        let control = manager.get_tearing_control(&surface, &state.qh, ());
+        control.set_presentation_hint(hint);
+    }
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(1920, 1080);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+
+    let output = f.niri_output(1);
+    let niri = f.niri();
+    let mapped = niri.layout.windows().next().unwrap().1;
+    let states = RenderElementStates {
+        states: [(
+            Id::from_wayland_resource(&*mapped.window.wl_surface().unwrap()),
+            RenderElementState {
+                visible_area: 1920 * 1080,
+                presentation_state,
+                needs_capture: false,
+            },
+        )]
+        .into_iter()
+        .collect(),
+    };
+    niri.may_tear(&output, &states)
+}
+
+#[test]
+fn rule_and_client_hint_decide_tearing() {
+    let on = "allow-tearing true";
+    let off = "allow-tearing false";
+    let by_hint = "allow-tearing \"client-hint\"";
+    let no_hint = None;
+    let vsync = Some(PresentationHint::Vsync);
+    let tearing = Some(PresentationHint::Async);
+
+    for (rule, hint, expected) in [
+        ("opacity 1.0", no_hint, false),
+        ("opacity 1.0", tearing, false),
+        (off, tearing, false),
+        (on, no_hint, true),
+        (on, vsync, true),
+        (on, tearing, true),
+        (by_hint, no_hint, false),
+        (by_hint, vsync, false),
+        (by_hint, tearing, true),
+    ] {
+        assert_eq!(
+            may_tear(rule, hint, true, ZERO_COPY),
+            expected,
+            "{rule}, {hint:?}"
+        );
+    }
+}
+
+#[test]
+fn only_fullscreen_direct_scanout_tears() {
+    assert!(!may_tear("allow-tearing true", None, false, ZERO_COPY));
+    assert!(!may_tear("allow-tearing true", None, true, RENDERED));
+}
+
+#[test]
+fn tearing_control_is_offered_once_a_rule_allows_tearing() {
+    let mut f = Fixture::with_config(parse("window-rule { allow-tearing false; }"));
+    let id = f.add_client();
+    assert!(f.client(id).state.tearing_control.is_none());
+
+    let config = parse("window-rule { allow-tearing \"client-hint\"; }");
+    f.niri_state().reload_config(Ok(config));
+    let id = f.add_client();
+    assert!(f.client(id).state.tearing_control.is_some());
+}
+
+#[test]
+fn render_delay_stops_while_tearing() {
+    let mut f = Fixture::with_config(parse("debug { max-render-time 1; }"));
+    f.add_output(1, (1920, 1080));
+    f.dispatch();
+    let output = f.niri_output(1);
+    let niri = f.niri();
+
+    let refresh = Duration::from_millis(100);
+    let state = niri.output_state.get_mut(&output).unwrap();
+    state.frame_clock = FrameClock::new(Some(refresh), false);
+
+    let mut show = |torn| {
+        let state = niri.output_state.get_mut(&output).unwrap();
+        state.redraw_state = RedrawState::Idle;
+        state.render_start = None;
+        if let Some(token) = state.render_delay_timer.take() {
+            niri.event_loop.remove(token);
+        }
+        let vblank = state.frame_shown(get_monotonic_time(), torn);
+        niri.schedule_after_vblank(&output, vblank, true, true);
+
+        let state = &niri.output_state[&output];
+        let delayed = state.render_delay_timer.is_some();
+        let queued = matches!(state.redraw_state, RedrawState::Queued);
+        (delayed, queued, state.render_start.is_some())
+    };
+
+    let held_back = (true, false, false);
+    // At once, and not measured.
+    let at_once = (false, true, false);
+    assert_eq!(show(false), held_back);
+    assert_eq!(show(true), at_once);
+    assert_eq!(show(true), at_once);
+    assert_eq!(show(false), held_back);
+}

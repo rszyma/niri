@@ -57,6 +57,11 @@ impl FrameClock {
         self.last_presentation_time = Some(presentation_time);
     }
 
+    /// Forgets the last VBlank, for when frames are shown without waiting for one.
+    pub fn forget_last_presentation(&mut self) {
+        self.last_presentation_time = None;
+    }
+
     pub fn next_presentation_time(&self) -> Duration {
         let mut now = get_monotonic_time();
 

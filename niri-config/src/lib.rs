@@ -1383,6 +1383,7 @@ mod tests {
                 default-column-display "tabbed"
                 default-floating-position x=100 y=-200 relative-to="bottom-left"
                 on-xdg-activate "ignore"
+                allow-tearing "client-hint"
                 variable-refresh-rate "fullscreen-only"
 
                 focus-ring {
@@ -2386,7 +2387,9 @@ mod tests {
                     clip_to_geometry: None,
                     baba_is_float: None,
                     block_out_from: None,
-                    allow_tearing: None,
+                    allow_tearing: Some(
+                        ClientHint,
+                    ),
                     variable_refresh_rate: Some(
                         FullscreenOnly,
                     ),
