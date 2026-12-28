@@ -1246,10 +1246,11 @@ impl RenderTimes {
 
     /// Whether a measured frame done at `now` is too late for `target`. Without VRR, the driver
     /// would hold it until the VBlank after, where it would show a refresh old; dropping it lets
-    /// the redraw for that VBlank show newer content instead.
+    /// the redraw for that VBlank show newer content instead. With VRR, a late flip only stretches
+    /// the refresh, unless the driver fixed the refresh rate.
     pub fn too_late(&self, now: Duration, target: Duration) -> bool {
         let blank = self.blank_before_deadline();
-        !blank.is_zero() && now + blank > target
+        !self.vrr_variable() && !blank.is_zero() && now + blank > target
     }
 
     /// Records a measured frame dropped for being late, with its render time.
@@ -9429,6 +9430,24 @@ mod render_times_tests {
         // With VRR, a late flip delays the VBlank instead of missing it.
         times.set_vrr(true, ms(16.67));
         assert!(!times.too_late(target - ms(0.6), target));
+        assert!(!times.too_late(target - ms(0.5), target));
+        assert!(!times.too_late(target + ms(1.), target));
+    }
+
+    #[test]
+    fn late_frames_miss_the_vblank_while_the_driver_fixes_the_refresh() {
+        let mut times = vrr_60_times();
+        times.set_blank(ms(0.667), ms(0.6));
+        let target = secs(10);
+        times.record_flip(Duration::ZERO);
+        let at = flips(&mut times, Duration::ZERO, 33.35, 6);
+        assert!(times.vrr_fixed());
+        assert!(!times.too_late(target - ms(0.7), target));
+        assert!(times.too_late(target - ms(0.5), target));
+
+        flips(&mut times, at, 16.67, 11);
+        assert!(times.vrr_variable());
+        assert!(!times.too_late(target - ms(0.5), target));
     }
 
     #[test]
