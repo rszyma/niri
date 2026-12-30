@@ -638,7 +638,12 @@ impl OutputState {
 /// Recent render times of an output, for the adaptive render delay.
 #[derive(Debug, Default)]
 pub struct RenderTimes {
+    /// Of composited frames.
     samples: VecDeque<Duration>,
+    /// Of frames which are only the buffer of a client: these need much less time.
+    scanout_samples: VecDeque<Duration>,
+    /// Whether the last frame was only the buffer of a client.
+    scanout: bool,
     /// Extra margin above the headroom after missed VBlanks; decays back to the headroom.
     miss_extra: Duration,
     /// Learned lowest miss margin.
@@ -1009,11 +1014,30 @@ impl RenderTimes {
 
     /// Records the time from the start of a redraw until its frame was queued, GPU work included.
     pub fn record(&mut self, render_time: Duration) {
-        if self.samples.len() == Self::MAX_SAMPLES {
-            self.samples.pop_front();
+        let samples = if self.scanout {
+            &mut self.scanout_samples
+        } else {
+            &mut self.samples
+        };
+        if samples.len() == Self::MAX_SAMPLES {
+            samples.pop_front();
         }
-        self.samples.push_back(render_time);
+        samples.push_back(render_time);
         self.frames += 1;
+    }
+
+    /// Sets whether the frame just drawn is only the buffer of a client, before it is recorded.
+    pub fn set_scanout(&mut self, scanout: bool) {
+        self.scanout = scanout;
+    }
+
+    /// The render times of recent frames like the last one.
+    fn recent(&self) -> &VecDeque<Duration> {
+        if self.scanout && !self.scanout_samples.is_empty() {
+            &self.scanout_samples
+        } else {
+            &self.samples
+        }
     }
 
     /// Keeps the details of the measured frame just queued.
@@ -1239,7 +1263,7 @@ impl RenderTimes {
 
     /// The median of the recent render times.
     fn usual_render_time(&self) -> Duration {
-        let mut samples: Vec<_> = self.samples.iter().copied().collect();
+        let mut samples: Vec<_> = self.recent().iter().copied().collect();
         samples.sort_unstable();
         samples.get(samples.len() / 2).copied().unwrap_or_default()
     }
@@ -1376,11 +1400,29 @@ impl RenderTimes {
         let upper = refresh_interval
             .saturating_sub(Self::EDGE + self.blank_before_deadline())
             .max(Self::EDGE);
-        let Some(slowest) = self.samples.iter().max() else {
+        let Some(slowest) = self.recent().iter().max() else {
             return initial.min(upper);
         };
         // No lower bound: the headroom is the margin for redraws slower than the slowest sample.
         (*slowest + self.miss_margin()).min(upper)
+    }
+
+    /// The time for a redraw with `config`, or `None` when it is off.
+    ///
+    /// A fixed time is for compositing. A client in direct scanout needs less, and one that follows
+    /// the reported deadline would only get older with more: so it gets the learned time, up to the
+    /// fixed one. The redraw has to start then, and not only the deadline to say so: a redraw that
+    /// starts before the deadline takes a late frame, and the one in time waits a refresh.
+    pub fn budget(&self, config: MaxRenderTime, refresh_interval: Duration) -> Option<Duration> {
+        let learned = self.max_render_time(Self::INITIAL, refresh_interval);
+        match config {
+            MaxRenderTime::Adaptive => Some(learned),
+            MaxRenderTime::Ms(_) => {
+                let fixed = config.fixed()?;
+                let scanout = self.scanout && !self.scanout_samples.is_empty();
+                Some(if scanout { fixed.min(learned) } else { fixed })
+            }
+        }
     }
 }
 
@@ -1395,10 +1437,9 @@ impl RenderTimes {
         let refresh_interval = frame_clock.refresh_interval();
         let adaptive = max_render_time.is_adaptive();
         let blank = self.blank_before_deadline();
-        let budget = if adaptive {
-            refresh_interval.map(|refresh| self.max_render_time(Self::INITIAL, refresh))
-        } else {
-            max_render_time.fixed()
+        let budget = match refresh_interval {
+            Some(refresh) => self.budget(max_render_time, refresh),
+            None => max_render_time.fixed(),
         }
         .map(|budget| budget + blank);
         niri_ipc::OutputRenderTimes {
@@ -1438,7 +1479,7 @@ impl RenderTimes {
                     direct_scanout: miss.frame.direct_scanout,
                 })
                 .collect(),
-            recent_us: self.samples.iter().copied().map(us).collect(),
+            recent_us: self.recent().iter().copied().map(us).collect(),
             recent_frames: self.shown_frames.iter().copied().collect(),
             content_commits: 0,
             focused_window: None,
@@ -9333,12 +9374,9 @@ fn render_delay(
         return None;
     }
     let refresh_interval = output_state.frame_clock.refresh_interval()?;
-    let max_render_time = match max_render_time {
-        MaxRenderTime::Adaptive => output_state
-            .render_times
-            .max_render_time(RenderTimes::INITIAL, refresh_interval),
-        MaxRenderTime::Ms(_) => max_render_time.fixed()?,
-    };
+    let max_render_time = output_state
+        .render_times
+        .budget(max_render_time, refresh_interval)?;
     let blank = output_state.render_times.blank_before_deadline();
     let deadline = (presentation_time + refresh_interval).checked_sub(max_render_time + blank)?;
     let delay = deadline.checked_sub(get_monotonic_time())?;
@@ -9393,7 +9431,7 @@ niri_render_elements! {
 mod render_times_tests {
     use std::time::Duration;
 
-    use super::{FrameDetails, MappedId, QueuedFrame, RenderTimes};
+    use super::{FrameDetails, MappedId, MaxRenderTime, QueuedFrame, RenderTimes};
 
     const REFRESH: Duration = Duration::from_micros(5556);
 
@@ -9681,6 +9719,43 @@ mod render_times_tests {
         times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
         times.set_blank(ms(0.1), ms(0.09));
         assert_near(times.commit_deadline(ms(0.1)), ms(0.39));
+    }
+
+    #[test]
+    fn scanout_has_its_own_render_times() {
+        let mut times = RenderTimes::default();
+        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
+        let refresh = ms(16.67);
+        let fixed = MaxRenderTime::Ms(4.);
+        times.record(ms(5.));
+        assert_near(
+            times.budget(MaxRenderTime::Adaptive, refresh).unwrap(),
+            ms(5.8),
+        );
+        assert_eq!(times.budget(fixed, refresh), Some(ms(4.)));
+
+        // Without a sample of its own, it is like the frames before.
+        times.set_scanout(true);
+        assert_eq!(times.budget(fixed, refresh), Some(ms(4.)));
+
+        times.record(ms(0.4));
+        assert_near(
+            times.budget(MaxRenderTime::Adaptive, refresh).unwrap(),
+            ms(1.2),
+        );
+        assert_near(times.budget(fixed, refresh).unwrap(), ms(1.2));
+        assert_eq!(times.budget(MaxRenderTime::Ms(0.), refresh), None);
+
+        // Never longer than the fixed time.
+        times.record(ms(6.));
+        assert_eq!(times.budget(fixed, refresh), Some(ms(4.)));
+
+        times.set_scanout(false);
+        assert_near(
+            times.budget(MaxRenderTime::Adaptive, refresh).unwrap(),
+            ms(5.8),
+        );
+        assert_eq!(times.budget(fixed, refresh), Some(ms(4.)));
     }
 
     #[test]

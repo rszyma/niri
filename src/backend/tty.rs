@@ -2180,10 +2180,11 @@ impl Tty {
 
                 let now = get_monotonic_time();
 
-                // An async flip can only change the primary plane.
-                let tear = direct_scanout
+                let only_scanout = direct_scanout
                     && res.cursor_element.is_none()
-                    && res.overlay_elements.is_empty()
+                    && res.overlay_elements.is_empty();
+                // An async flip can only change the primary plane.
+                let tear = only_scanout
                     && niri.may_tear(output, &res.states)
                     && surface.async_flips.allowed(now);
                 if tear {
@@ -2204,6 +2205,7 @@ impl Tty {
                 }) {
                     // The swapchain buffer just drawn is not queued, so its damage must not count.
                     drm_compositor.reset_buffer_ages();
+                    output_state.render_times.set_scanout(only_scanout);
                     output_state
                         .render_times
                         .record_dropped(now.saturating_sub(start));
@@ -2288,6 +2290,7 @@ impl Tty {
                             // Put the Tracy frame back since we are expecting a VBlank.
                             surface.vblank_frame = vblank_frame;
 
+                            output_state.render_times.set_scanout(only_scanout);
                             output_state
                                 .render_times
                                 .record_presented(render_start.is_some());
