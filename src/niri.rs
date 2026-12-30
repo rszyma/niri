@@ -1370,20 +1370,6 @@ impl RenderTimes {
         self.blank_before_deadline() + self.miss_margin() + redraw
     }
 
-    /// The deadline for commits of a client in direct scanout, when niri's own redraw at `now` took
-    /// `redraw`: the one of a redraw that its commit starts, which takes about as long.
-    ///
-    /// Reporting the start of niri's own redraw instead would keep a client that follows it early
-    /// for good: its commits then always come before that redraw, however early `max-render-time`
-    /// starts it.
-    pub fn scanout_deadline(&self, now: Duration, redraw: Duration) -> Duration {
-        self.commit_deadline(
-            self.slowest_commit_redraw(now)
-                .unwrap_or_default()
-                .max(redraw),
-        )
-    }
-
     /// The slowest recent render time plus the miss margin, or `initial` before any samples.
     /// It counts back from `blank_before_deadline()` before the presentation time.
     pub fn max_render_time(&self, initial: Duration, refresh_interval: Duration) -> Duration {
@@ -9695,21 +9681,6 @@ mod render_times_tests {
         times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
         times.set_blank(ms(0.1), ms(0.09));
         assert_near(times.commit_deadline(ms(0.1)), ms(0.39));
-    }
-
-    #[test]
-    fn scanout_deadline_does_not_depend_on_max_render_time() {
-        let mut times = RenderTimes::default();
-        times.set_fixed_headroom(Some(ms(0.8)), Some(ms(0.2)));
-        times.set_blank(ms(0.6), ms(0.6));
-        // As after a slow desktop.
-        times.record(ms(6.));
-        assert_near(times.scanout_deadline(ms(1000.), ms(0.4)), ms(1.8));
-
-        times.record_commit_redraw(ms(1000.), ms(0.7));
-        assert_near(times.scanout_deadline(ms(1100.), ms(0.4)), ms(2.1));
-        assert_near(times.scanout_deadline(ms(1100.), ms(0.9)), ms(2.3));
-        assert_near(times.scanout_deadline(ms(9000.), ms(0.4)), ms(1.8));
     }
 
     #[test]

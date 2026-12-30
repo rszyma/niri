@@ -2180,11 +2180,10 @@ impl Tty {
 
                 let now = get_monotonic_time();
 
-                let only_scanout = direct_scanout
-                    && res.cursor_element.is_none()
-                    && res.overlay_elements.is_empty();
                 // An async flip can only change the primary plane.
-                let tear = only_scanout
+                let tear = direct_scanout
+                    && res.cursor_element.is_none()
+                    && res.overlay_elements.is_empty()
                     && niri.may_tear(output, &res.states)
                     && surface.async_flips.allowed(now);
                 if tear {
@@ -2216,17 +2215,7 @@ impl Tty {
                     let presentation_feedbacks =
                         niri.take_presentation_feedbacks(output, &res.states);
                     let mut deadline_feedbacks = niri.take_deadline_feedbacks(output);
-                    let render_times = &mut niri.output_state.get_mut(output).unwrap().render_times;
                     deadline_feedbacks.set_deadline(match render_start {
-                        // The client was the only thing to redraw for. Had it committed after this
-                        // redraw was due, there would have been nothing to redraw then, and the
-                        // commit would have started one.
-                        Some(_) if only_scanout => {
-                            let now = get_monotonic_time();
-                            render_times
-                                .scanout_deadline(now, now.saturating_sub(render_begin))
-                                .min(target_presentation_time.saturating_sub(render_begin))
-                        }
                         // niri redrew on its own: a commit after this render took the elements
                         // would have waited for the next refresh. Not from the start of the
                         // redraw: when it renders after the VBlank it was meant for, the target is
@@ -2238,13 +2227,14 @@ impl Tty {
                         // this one did not.
                         None => {
                             let now = get_monotonic_time();
+                            let times =
+                                &mut niri.output_state.get_mut(output).unwrap().render_times;
                             let redraw = now.saturating_sub(render_begin);
                             if !tear {
-                                render_times.record_commit_redraw(now, redraw);
+                                times.record_commit_redraw(now, redraw);
                             }
-                            render_times.commit_deadline(
-                                render_times.slowest_commit_redraw(now).unwrap_or(redraw),
-                            )
+                            times
+                                .commit_deadline(times.slowest_commit_redraw(now).unwrap_or(redraw))
                         }
                     });
                     let data = (
