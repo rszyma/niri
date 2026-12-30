@@ -400,7 +400,8 @@ struct Surface {
 /// When to try async page flips again after the driver refused one.
 ///
 /// The reason can be permanent, such as a buffer format, or pass with the next buffer. So the
-/// pause grows while refusals keep coming, and meanwhile frames take the normal path.
+/// pause grows while refusals keep coming, and meanwhile frames take the normal path. A flip that
+/// worked shows that the reason passes, so the pause starts over.
 #[derive(Debug)]
 struct AsyncFlips {
     supported: bool,
@@ -422,6 +423,11 @@ impl AsyncFlips {
 
     fn allowed(&self, now: Duration) -> bool {
         self.supported && self.refused_at.is_none_or(|at| now >= at + self.pause)
+    }
+
+    /// Records that the driver took an async flip.
+    fn accepted(&mut self) {
+        self.refused_at = None;
     }
 
     /// Records that the driver refused an async flip. Returns how long to pause them.
@@ -2238,6 +2244,9 @@ impl Tty {
                             let torn = drm_compositor.pending_frame().is_some_and(|frame| {
                                 frame.presentation_mode == PresentationMode::Async
                             });
+                            if torn {
+                                surface.async_flips.accepted();
+                            }
                             let window = niri
                                 .layout
                                 .focus_with_output()
@@ -3987,6 +3996,19 @@ mod tests {
         // A refusal long after the last one starts over.
         now += AsyncFlips::MAX_PAUSE * 2;
         assert_eq!(flips.refused(now), AsyncFlips::MIN_PAUSE);
+    }
+
+    #[test]
+    fn async_flips_pause_starts_over_after_one_worked() {
+        let mut flips = AsyncFlips::new(true);
+        let secs = Duration::from_secs;
+        assert_eq!(flips.refused(secs(100)), secs(1));
+        assert_eq!(flips.refused(secs(101)), secs(2));
+        assert_eq!(flips.refused(secs(103)), secs(4));
+        flips.accepted();
+        assert!(flips.allowed(secs(107)));
+        assert_eq!(flips.refused(secs(107)), secs(1));
+        assert_eq!(flips.refused(secs(108)), secs(2));
     }
 
     #[test]
