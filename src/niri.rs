@@ -1633,14 +1633,14 @@ pub struct PendingMruCommit {
     stamp: Duration,
 }
 
-/// A redraw too late for its VBlank, held until the commit deadline of the next one.
+/// A redraw too late for its VBlank, held until the commit deadline of the next one at the latest.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum LateRedraw {
     #[default]
     None,
-    /// Waiting for the render delay timer.
-    Held,
-    /// The timer fired: the redraw runs now, and is not held again.
+    /// Waiting for the render delay timer. Without newer content by then, until this time.
+    Held(Duration),
+    /// The timer fired: the redraw runs now or with the next commit, and is not held again.
     Due,
 }
 
@@ -6385,14 +6385,21 @@ impl Niri {
     ///
     /// Without VRR, a frame queued after the deadline shows at the VBlank after its target, and
     /// takes that VBlank: a newer frame committed in time for it waits a refresh more. Held, the
-    /// redraw takes the newest content at that deadline. Nothing shows later than without the
-    /// hold, as niri shows a commit at its reported deadline in time.
+    /// redraw takes the newer frame like without the late one: when the render delay ends, or when
+    /// it is committed after that. Only without a newer frame, it waits until that deadline.
     fn hold_late_redraw(&mut self, backend: &Backend, output: &Output, target: Duration) -> bool {
-        let max_render_time_on = self.config.borrow().debug.max_render_time.is_on();
+        let max_render_time = self.config.borrow().debug.max_render_time;
         let monitors_active = self.monitors_active && backend.is_active();
         let state = self.output_state.get_mut(output).unwrap();
-        if mem::take(&mut state.late_redraw) == LateRedraw::Due
-            || !max_render_time_on
+        let due = mem::take(&mut state.late_redraw) == LateRedraw::Due;
+        if due {
+            // A commit came before the deadline.
+            if let Some(token) = state.render_delay_timer.take() {
+                self.event_loop.remove(token);
+            }
+        }
+        if due
+            || !max_render_time.is_on()
             || !monitors_active
             || !matches!(state.redraw_state, RedrawState::Queued)
             || state.render_start.is_some()
@@ -6421,8 +6428,9 @@ impl Niri {
             return false;
         };
         state.render_times.record_held();
-        self.queue_delayed_redraw(output, delay, true);
-        self.output_state.get_mut(output).unwrap().late_redraw = LateRedraw::Held;
+        let first = render_delay(max_render_time, state, target).map_or(delay, |d| d.min(delay));
+        self.queue_delayed_redraw(output, first, false);
+        self.output_state.get_mut(output).unwrap().late_redraw = LateRedraw::Held(now + delay);
         true
     }
 
@@ -6594,21 +6602,27 @@ impl Niri {
             return;
         };
         output_state.render_delay_timer = None;
-        let held = output_state.late_redraw == LateRedraw::Held;
-        if held {
-            output_state.late_redraw = LateRedraw::Due;
-        }
+        let held_until = match output_state.late_redraw {
+            LateRedraw::Held(until) => {
+                output_state.late_redraw = LateRedraw::Due;
+                Some(until)
+            }
+            _ => None,
+        };
         let RedrawState::WaitingForVBlank { redraw_needed } = output_state.redraw_state else {
             self.queue_redraw(output);
             return;
         };
         output_state.redraw_state = RedrawState::Idle;
         if !redraw_needed {
+            if let Some(until) = held_until {
+                self.queue_held_redraw(output, until);
+            }
             return;
         }
         // A held redraw renders like the commit that started it: its time does not count as
         // niri's own.
-        if !held && self.config.borrow().debug.max_render_time.is_on() {
+        if held_until.is_none() && self.config.borrow().debug.max_render_time.is_on() {
             // From the time the timer should have fired, so that a late wakeup counts as render
             // time.
             let now = get_monotonic_time();
@@ -6616,6 +6630,28 @@ impl Niri {
             output_state.render_wake_late = Some(now.saturating_sub(deadline));
         }
         self.queue_redraw(output);
+    }
+
+    /// Redraws at `deadline` for a held redraw, unless a commit does it before.
+    fn queue_held_redraw(&mut self, output: &Output, deadline: Duration) {
+        let delay = deadline.saturating_sub(get_monotonic_time());
+        if delay.is_zero() {
+            self.queue_redraw(output);
+            return;
+        }
+        let timer_output = output.clone();
+        let token = self
+            .event_loop
+            .insert_source(Timer::from_duration(delay), move |_, _, data| {
+                if let Some(state) = data.niri.output_state.get_mut(&timer_output) {
+                    state.render_delay_timer = None;
+                    data.niri.queue_redraw(&timer_output);
+                }
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        let output_state = self.output_state.get_mut(output).unwrap();
+        output_state.render_delay_timer = Some(token);
     }
 
     pub fn refresh_on_demand_vrr(&mut self, backend: &mut Backend, output: &Output) {

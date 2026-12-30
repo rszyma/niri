@@ -213,7 +213,7 @@ pub struct OutputRenderTimes {
     #[serde(default)]
     pub dropped: u64,
     /// Number of redraws too late for their VBlank, such as for a client commit, held until the
-    /// commit deadline of the next VBlank to show the newest content then.
+    /// commit deadline of the next VBlank at the latest, to show newer content if it comes.
     #[serde(default)]
     pub held: u64,
     /// Whether the last shown frame tore: it went to the display at once, without waiting for the
