@@ -114,6 +114,10 @@ pub enum Msg {
     /// Send a raw JSON request to the compositor, reading from stdin.
     RawRequest,
     /// Print render time statistics every second until interrupted.
+    ///
+    /// The content age is how long a new frame of the focused window waited, from when it was
+    /// ready until it was shown. The update interval is the time between two such frames; longer
+    /// ones than 100 ms are left out, as the window had nothing to draw.
     RenderTimes,
 }
 

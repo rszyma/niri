@@ -9,8 +9,8 @@ use niri_config::OutputName;
 use niri_ipc::socket::Socket;
 use niri_ipc::{
     Action, Cast, CastKind, CastTarget, Event, KeyboardLayouts, LogicalOutput, Mode, Output,
-    OutputConfigChanged, OutputRenderTimes, Overview, Request, Response, Transform, Window,
-    WindowLayout,
+    OutputConfigChanged, OutputRenderTimes, Overview, Request, Response, ShownFrame, Transform,
+    Window, WindowLayout,
 };
 use serde_json::json;
 
@@ -721,13 +721,21 @@ fn render_times_label(name: &str, t: &OutputRenderTimes) -> String {
     }
 }
 
-/// A line explaining the VRR state of an output, when it changed since `prev`.
+/// A line with the refresh rate and VRR state of an output, when they changed since `prev`.
 fn render_times_note(
     name: &str,
     t: &OutputRenderTimes,
     prev: Option<&OutputRenderTimes>,
 ) -> Option<String> {
-    let state = |t: &OutputRenderTimes| (t.vrr, t.vrr_fixed, t.vrr_slack_us, t.blank_us);
+    let state = |t: &OutputRenderTimes| {
+        (
+            t.refresh_interval_us,
+            t.vrr,
+            t.vrr_fixed,
+            t.vrr_slack_us,
+            t.blank_us,
+        )
+    };
     if prev.is_some_and(|prev| state(prev) == state(t)) {
         return None;
     }
@@ -752,21 +760,25 @@ fn render_times_note(
             None => String::from("no VRR, late frames miss a whole refresh"),
         }
     };
-    Some(format!("* {name}: {note}"))
+    let hz = match t.refresh_interval_us {
+        Some(us) if us > 0 => format!("{:.1} Hz, ", 1_000_000. / us as f64),
+        _ => String::new(),
+    };
+    Some(format!("* {name}: {hz}{note}"))
 }
 
 /// The two-line column header for `format_render_times`.
 fn render_times_header(name_width: usize) -> String {
     format!(
-        "{:name_width$} {:^29} | {:^13} | {:^17} | {:^27} | {:^20} |\n\
+        "{:name_width$} {:^29} | {:^13} | {:^17} | {:^13} | {:^15} |\n\
          {:name_width$} {:>6} {:>6} {:>6} {:>8} | {:>6} {:>6} | {:>5} {:>5} {:>5} | \
-         {:>6} {:>6} {:>6} {:>6} | {:>6} {:>6} {:>6} | missed/frames",
+         {:>6} {:>6} | {:>7} {:>7} | missed/frames",
         "",
         "times in ms",
-        "render",
+        "niri render",
         "frames per second",
         "content age",
-        "refresh, times in ms",
+        "update interval",
         "",
         "saved",
         "budget",
@@ -777,13 +789,10 @@ fn render_times_header(name_width: usize) -> String {
         "shown",
         "same",
         "miss",
-        "min",
         "avg",
         "max",
-        "jump",
-        "Hz",
+        "avg",
         "max",
-        "jitter",
     )
 }
 
@@ -794,6 +803,20 @@ fn fmt_render_ms(us: Option<u64>) -> String {
         Some(us) => format!("{:>6.2}", us as f64 / 1000.),
         None => format!("{:>6}", "-"),
     }
+}
+
+/// The times between shown updates of the focused window, for the updates after `after_us`.
+fn update_intervals(frames: &[ShownFrame], after_us: u64) -> Vec<u64> {
+    // Longer ones come from a window with nothing to draw.
+    const MAX_INTERVAL_US: u64 = 100_000;
+
+    let updates: Vec<_> = frames.iter().filter(|f| f.ready_us.is_some()).collect();
+    updates
+        .windows(2)
+        .filter(|pair| pair[1].shown_us > after_us && pair[0].window_id == pair[1].window_id)
+        .map(|pair| pair[1].shown_us.saturating_sub(pair[0].shown_us))
+        .filter(|interval| *interval <= MAX_INTERVAL_US)
+        .collect()
 }
 
 /// Formats one second of render times: the aligned line for `render_times_header`, and a line
@@ -837,7 +860,6 @@ fn format_render_times(
     let new_frames = since(t.frames, |p| p.frames);
     let new_missed = since(t.missed, |p| p.missed);
     let presented = since(t.presented, |p| p.presented);
-    let unmeasured = since(t.unmeasured, |p| p.unmeasured);
     let not_presented = since(t.not_presented, |p| p.not_presented);
     let dropped = since(t.dropped, |p| p.dropped);
     let held = since(t.held, |p| p.held);
@@ -849,55 +871,29 @@ fn format_render_times(
     let new_aged = since(t.content_aged, |p| p.content_aged) as usize;
     let ages = &t.recent_content_age_us[t.recent_content_age_us.len().saturating_sub(new_aged)..];
     let age_avg = (!ages.is_empty()).then(|| ages.iter().sum::<u64>() / ages.len() as u64);
-    let age_jump = (ages.len() >= 2).then(|| {
-        ages.windows(2)
-            .map(|pair| pair[0].abs_diff(pair[1]))
-            .max()
-            .unwrap_or(0)
-    });
 
-    // Gaps of over 2.5 refreshes come from idling, not from the display.
-    let new_gaps = since(t.vblank_gapped, |p| p.vblank_gapped) as usize;
-    let is_shown = |gap: &u64| {
-        t.refresh_interval_us
-            .is_none_or(|refresh| *gap <= refresh * 5 / 2)
-    };
-    let window = &t.recent_vblank_gap_us[t.recent_vblank_gap_us.len().saturating_sub(new_gaps)..];
-    let gaps: Vec<u64> = window.iter().copied().filter(is_shown).collect();
-    // Frame pacing jitter: the largest change from one gap to the next. At a fixed refresh rate,
-    // gaps are whole refreshes, and change whenever clients skip one.
-    let jitter = window
-        .windows(2)
-        .filter(|pair| pair.iter().all(is_shown))
-        .map(|pair| pair[0].abs_diff(pair[1]))
-        .max()
-        .filter(|_| t.vrr && !t.vrr_fixed);
-    let hz = match gaps.iter().sum::<u64>() / gaps.len().max(1) as u64 {
-        0 => format!("{:>6}", "-"),
-        avg => format!("{:>6.1}", 1_000_000. / avg as f64),
-    };
+    let last_shown = prev
+        .and_then(|p| p.recent_frames.last())
+        .map_or(0, |frame| frame.shown_us);
+    let intervals = update_intervals(&t.recent_frames, last_shown);
+    let interval_avg =
+        (!intervals.is_empty()).then(|| intervals.iter().sum::<u64>() / intervals.len() as u64);
 
     let mut line = format!(
         "{name:name_width$} {budget} {margin} {headroom:>8} | {render_avg} {render_max} | \
          {presented:>5} {not_presented:>5} {new_missed:>5} | \
-         {age_min} {age_avg} {age_max} {age_jump} | {hz} {gap_max} {jitter} | {}/{}",
+         {age_avg} {age_max} | {interval_avg:>7} {interval_max:>7} | {}/{}",
         t.missed,
         t.frames,
         margin = fmt_render_ms(t.adaptive.then_some(t.miss_margin_us)),
         headroom = fmt_render_ms(t.adaptive.then_some(t.headroom_us)),
         render_avg = fmt_render_ms(render_avg),
         render_max = fmt_render_ms(render_max),
-        age_min = fmt_render_ms(ages.iter().min().copied()),
         age_avg = fmt_render_ms(age_avg),
         age_max = fmt_render_ms(ages.iter().max().copied()),
-        age_jump = fmt_render_ms(age_jump),
-        jitter = fmt_render_ms(jitter),
-        gap_max = fmt_render_ms(gaps.iter().max().copied()),
+        interval_avg = fmt_render_ms(interval_avg),
+        interval_max = fmt_render_ms(intervals.iter().max().copied()),
     );
-    if unmeasured > 0 {
-        // Frames composited without the render delay, such as the first one after idle.
-        line.push_str(&format!("   ({unmeasured} undelayed)"));
-    }
     if torn > 0 {
         line.push_str(&format!("   ({torn} torn, shown at once)"));
     }
@@ -1239,6 +1235,38 @@ mod tests {
         assert!(!is_render_idle(&render_times(1001, 3), &prev));
     }
 
+    fn update(window_id: u64, new_content: bool, shown_us: u64) -> ShownFrame {
+        ShownFrame {
+            number: 1,
+            window_id: Some(window_id),
+            ready_us: new_content.then_some(shown_us),
+            started_us: shown_us,
+            queued_us: shown_us,
+            shown_us,
+            delayed: true,
+            direct_scanout: false,
+            torn: false,
+        }
+    }
+
+    #[test]
+    fn test_update_intervals() {
+        let frames = [
+            update(1, true, 10_000),
+            update(1, true, 16_000),
+            // Nothing new of the window, such as when only the cursor moved.
+            update(1, false, 22_000),
+            update(1, true, 41_000),
+            // Another window got the focus, then had nothing to draw for a while.
+            update(2, true, 47_000),
+            update(2, true, 53_000),
+            update(2, true, 300_000),
+        ];
+        assert_eq!(update_intervals(&frames, 0), [6000, 25_000, 6000]);
+        assert_eq!(update_intervals(&frames, 16_000), [25_000, 6000]);
+        assert_eq!(update_intervals(&frames, 300_000), [0; 0]);
+    }
+
     #[test]
     fn test_retain_new_frames() {
         let mut last_shown = HashMap::new();
@@ -1286,8 +1314,11 @@ mod tests {
         let mut t = render_times(1003, 3);
         t.recent_us = vec![40, 50, 160];
         t.recent_content_age_us = vec![2630, 4740, 3930];
-        // The last gap is from idling, so it is left out.
-        t.recent_vblank_gap_us = vec![5560, 11_120, 250_000];
+        t.recent_frames = vec![
+            update(1, true, 10_000),
+            update(1, true, 15_560),
+            update(1, true, 26_680),
+        ];
         // The last frame missed its VBlank, so it saved a refresh less.
         t.recent_shown_lag_us = vec![1000, 1000, 6560];
         t.misses = vec![niri_ipc::RenderMiss {
@@ -1310,11 +1341,11 @@ mod tests {
         assert_snapshot!(
             format!("{}\n{line}\n{}\n{idle_line}", render_times_header(8), misses.join("\n")),
             @r"
-                          times in ms          |    render     | frames per second |         content age         | refresh, times in ms |
-                  saved budget margin headroom |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    max jitter | missed/frames
-        HDMI-A-2   2.70   0.97   0.81     0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9  11.12      - | 3/1003
+                          times in ms          |  niri render  | frames per second |  content age  | update interval |
+                  saved budget margin headroom |    avg    max | shown  same  miss |    avg    max |     avg     max | missed/frames
+        HDMI-A-2   2.70   0.97   0.81     0.70 |   0.08   0.16 |     3     0     1 |   3.77   4.74 |    8.34   11.12 | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
-        HDMI-A-2      -   0.97   0.81     0.70 |      -      - |     1     0     0 |      -      -      -      - |      -      -      - | 3/1003   (1 undelayed)
+        HDMI-A-2      -   0.97   0.81     0.70 |      -      - |     1     0     0 |      -      - |       -       - | 3/1003
         "
         );
     }
@@ -1325,7 +1356,6 @@ mod tests {
         let mut t = render_times(1003, 3);
         t.vrr = true;
         t.vrr_slack_us = Some(15_270);
-        t.recent_vblank_gap_us = vec![5560, 6760, 5900];
         t.recent_us = vec![40, 50, 160];
         t.recent_content_age_us = vec![2630, 4740, 3930];
         t.misses = vec![
@@ -1352,7 +1382,7 @@ mod tests {
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR)      -   0.97   0.81     0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |  164.7   6.76   1.20 | 3/1003
+        HDMI-A-2 (VRR)      -   0.97   0.81     0.70 |   0.08   0.16 |     3     0     2 |   3.77   4.74 |       -       - | 3/1003
         ! HDMI-A-2 (VRR) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
         ! HDMI-A-2 (VRR) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
         "
@@ -1376,9 +1406,9 @@ mod tests {
             .map(|note| note.unwrap_or_else(|| String::from("-")))
             .join("\n"),
             @r"
-        * HDMI-A-2: VRR, the display waits up to 4.17 ms for a late frame; later ones cost a whole refresh
+        * HDMI-A-2: 180.0 Hz, VRR, the display waits up to 4.17 ms for a late frame; later ones cost a whole refresh
         -
-        * HDMI-A-2: the driver fixed the refresh rate despite VRR, so late frames miss a whole refresh; niri composites right after the VBlank until frames come at the full rate again
+        * HDMI-A-2: 180.0 Hz, the driver fixed the refresh rate despite VRR, so late frames miss a whole refresh; niri composites right after the VBlank until frames come at the full rate again
         "
         );
     }
