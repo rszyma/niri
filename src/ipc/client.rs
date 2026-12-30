@@ -864,12 +864,14 @@ fn format_render_times(
     };
     let window = &t.recent_vblank_gap_us[t.recent_vblank_gap_us.len().saturating_sub(new_gaps)..];
     let gaps: Vec<u64> = window.iter().copied().filter(is_shown).collect();
-    // Frame pacing jitter: the largest change from one gap to the next.
+    // Frame pacing jitter: the largest change from one gap to the next. At a fixed refresh rate,
+    // gaps are whole refreshes, and change whenever clients skip one.
     let jitter = window
         .windows(2)
         .filter(|pair| pair.iter().all(is_shown))
         .map(|pair| pair[0].abs_diff(pair[1]))
-        .max();
+        .max()
+        .filter(|_| t.vrr && !t.vrr_fixed);
     let hz = match gaps.iter().sum::<u64>() / gaps.len().max(1) as u64 {
         0 => format!("{:>6}", "-"),
         avg => format!("{:>6.1}", 1_000_000. / avg as f64),
@@ -1310,7 +1312,7 @@ mod tests {
             @r"
                           times in ms          |    render     | frames per second |         content age         | refresh, times in ms |
                   saved budget margin headroom |    avg    max | shown  same  miss |    min    avg    max   jump |     Hz    max jitter | missed/frames
-        HDMI-A-2   2.70   0.97   0.81     0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9  11.12   5.56 | 3/1003
+        HDMI-A-2   2.70   0.97   0.81     0.70 |   0.08   0.16 |     3     0     1 |   2.63   3.77   4.74   2.11 |  119.9  11.12      - | 3/1003
         ! HDMI-A-2 miss #3: shown 5.56 late, render 0.14, timer 0.00 late, direct scanout
         HDMI-A-2      -   0.97   0.81     0.70 |      -      - |     1     0     0 |      -      -      -      - |      -      -      - | 3/1003   (1 undelayed)
         "
@@ -1323,6 +1325,7 @@ mod tests {
         let mut t = render_times(1003, 3);
         t.vrr = true;
         t.vrr_slack_us = Some(15_270);
+        t.recent_vblank_gap_us = vec![5560, 6760, 5900];
         t.recent_us = vec![40, 50, 160];
         t.recent_content_age_us = vec![2630, 4740, 3930];
         t.misses = vec![
@@ -1349,7 +1352,7 @@ mod tests {
         assert_snapshot!(
             format!("{line}\n{}", misses.join("\n")),
             @r"
-        HDMI-A-2 (VRR)      -   0.97   0.81     0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |      -      -      - | 3/1003
+        HDMI-A-2 (VRR)      -   0.97   0.81     0.70 |   0.08   0.16 |     3     0     2 |   2.63   3.77   4.74   2.11 |  164.7   6.76   1.20 | 3/1003
         ! HDMI-A-2 (VRR) miss #2: shown 0.31 late, render 0.14, timer 0.00 late, direct scanout
         ! HDMI-A-2 (VRR) miss #3: shown 20.83 late, render 0.14, timer 0.00 late, composited, refresh repeated
         "
