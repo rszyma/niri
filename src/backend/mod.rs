@@ -197,6 +197,15 @@ impl Backend {
         }
     }
 
+    /// Whether an async page flip on this output can work now.
+    pub fn can_flip_async(&self, output: &Output) -> bool {
+        match self {
+            Backend::Tty(tty) => tty.can_flip_async(output),
+            Backend::Winit(_) => false,
+            Backend::Headless(_) => false,
+        }
+    }
+
     pub fn set_output_on_demand_vrr(&mut self, niri: &mut Niri, output: &Output, enable_vrr: bool) {
         match self {
             Backend::Tty(tty) => tty.set_output_on_demand_vrr(niri, output, enable_vrr),

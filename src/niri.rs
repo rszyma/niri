@@ -580,6 +580,8 @@ pub struct OutputState {
     pub render_target: Option<Duration>,
     /// A redraw too late for its VBlank, held for the next one.
     pub late_redraw: LateRedraw,
+    /// The VBlank that the frame of this redraw is late for, if it can tear to show at once.
+    pub late_for: Option<Duration>,
     /// Commit time of the focused window when the frame waiting to be presented was queued, if no
     /// frame before it had that commit.
     pub latched_commit: Option<(MappedId, Duration)>,
@@ -608,11 +610,22 @@ impl OutputState {
     /// after, or zero when there is none to wait for.
     ///
     /// A torn frame is shown between VBlanks, so its time says nothing about the next one, and the
-    /// next redraw goes out at once.
-    pub fn frame_shown(&mut self, time: Duration, torn: bool) -> Duration {
-        self.tearing = torn;
+    /// next redraw goes out at once. One that only tore because it was late for the VBlank
+    /// `late_for` stands in for the frame of that VBlank.
+    pub fn frame_shown(
+        &mut self,
+        time: Duration,
+        torn: bool,
+        late_for: Option<Duration>,
+    ) -> Duration {
+        self.tearing = torn && late_for.is_none();
         if torn {
             self.render_times.torn += 1;
+        }
+        if let Some(vblank) = late_for {
+            self.frame_clock.presented(vblank);
+            vblank
+        } else if torn {
             self.frame_clock.forget_last_presentation();
             Duration::ZERO
         } else {
@@ -1319,6 +1332,13 @@ impl RenderTimes {
             direct_scanout: frame.direct_scanout,
             torn: frame.torn,
         });
+    }
+
+    /// Whether the last shown frame was the buffer of a window, without compositing.
+    pub fn last_shown_directly(&self) -> bool {
+        self.shown_frames
+            .back()
+            .is_some_and(|frame| frame.direct_scanout)
     }
 
     /// Records a redraw too late for its VBlank, held for the next one.
@@ -4298,6 +4318,7 @@ impl Niri {
             render_wake_late: None,
             render_target: None,
             late_redraw: LateRedraw::None,
+            late_for: None,
             latched_commit: None,
             queued_commit: None,
             steady_vblank: true,
@@ -6241,7 +6262,9 @@ impl Niri {
 
         let target_presentation_time = state.frame_clock.next_presentation_time();
 
-        if self.hold_late_redraw(backend, output, target_presentation_time) {
+        if self.tear_late_redraw(backend, output, target_presentation_time)
+            || self.hold_late_redraw(backend, output, target_presentation_time)
+        {
             return;
         }
 
@@ -6379,6 +6402,53 @@ impl Niri {
         });
     }
 
+    /// Lets a redraw for a late client commit tear, if the window rule allows that. Returns whether
+    /// it has to wait: a frame just too late for a normal flip shows without a visible tear when it
+    /// goes out while the display is in the blank.
+    fn tear_late_redraw(&mut self, backend: &Backend, output: &Output, target: Duration) -> bool {
+        let monitors_active = self.monitors_active && backend.is_active();
+        let allowed = monitors_active
+            && self.tearing_rule(output) == TearingRule::AdaptiveVsync
+            && backend.can_flip_async(output);
+        let state = self.output_state.get_mut(output).unwrap();
+        state.late_for = None;
+        if !allowed
+            || state.render_start.is_some()
+            || state.frame_clock.vrr()
+            || !state.render_times.last_shown_directly()
+        {
+            return false;
+        }
+        let (Some(refresh), Some(last)) = (
+            state.frame_clock.refresh_interval(),
+            state.frame_clock.last_presentation_time(),
+        ) else {
+            return false;
+        };
+        let now = get_monotonic_time();
+        let times = &state.render_times;
+        let redraw = times.slowest_commit_redraw(now).unwrap_or_default();
+        let Some((vblank, start)) = late_tear(
+            now,
+            target,
+            refresh,
+            last,
+            times.commit_deadline(redraw),
+            times.blank_before_deadline(),
+        ) else {
+            return false;
+        };
+        let wait = start.saturating_sub(now);
+        if !wait.is_zero() && matches!(state.redraw_state, RedrawState::Queued) {
+            self.queue_delayed_redraw(output, wait, true);
+            let state = self.output_state.get_mut(output).unwrap();
+            state.late_redraw = LateRedraw::Held(start);
+            return true;
+        }
+        state.late_for = Some(vblank);
+        false
+    }
+
     /// Holds a redraw that did not start from the render delay, such as for a client commit, when
     /// it is too late for its VBlank: until the deadline that niri reports for commits to the next
     /// one.
@@ -6399,6 +6469,7 @@ impl Niri {
             }
         }
         if due
+            || state.late_for.is_some()
             || !max_render_time.is_on()
             || !monitors_active
             || !matches!(state.redraw_state, RedrawState::Queued)
@@ -6700,6 +6771,15 @@ impl Niri {
         backend.set_output_on_demand_vrr(self, output, current);
     }
 
+    /// The tearing rule of the fullscreen window on `output`.
+    fn tearing_rule(&self, output: &Output) -> TearingRule {
+        self.layout
+            .monitor_for_output(output)
+            .and_then(|mon| mon.fullscreen_window_above_top_layer())
+            .and_then(|mapped| mapped.rules().allow_tearing)
+            .unwrap_or(TearingRule::Off)
+    }
+
     /// Whether `output` shows a fullscreen window in direct scanout, going by the states of the
     /// frame just rendered, which may tear.
     pub fn may_tear(&self, output: &Output, render_element_states: &RenderElementStates) -> bool {
@@ -6710,8 +6790,9 @@ impl Niri {
         else {
             return false;
         };
-        let rule = mapped.rules().allow_tearing.unwrap_or(TearingRule::Off);
-        if rule == TearingRule::Off {
+        let rule = self.tearing_rule(output);
+        let late = || self.output_state[output].late_for.is_some();
+        if rule == TearingRule::Off || (rule == TearingRule::AdaptiveVsync && !late()) {
             return false;
         }
 
@@ -6723,7 +6804,7 @@ impl Niri {
                     state.presentation_state == RenderElementPresentationState::ZeroCopy
                 });
             if zero_copy {
-                may_tear |= rule == TearingRule::On || has_async_hint(states);
+                may_tear |= rule != TearingRule::ClientHint || has_async_hint(states);
             }
         });
         may_tear
@@ -9196,12 +9277,14 @@ fn scale_relocate_crop<E: Element>(
     CropRenderElement::from_element(elem, output_scale, ws_geo)
 }
 
-/// Whether any window rule can make a window tear.
+/// Whether any window rule lets a window tear all the time.
 fn allows_tearing(config: &Config) -> bool {
-    config
-        .window_rules
-        .iter()
-        .any(|rule| rule.allow_tearing.is_some_and(|x| x != TearingRule::Off))
+    config.window_rules.iter().any(|rule| {
+        matches!(
+            rule.allow_tearing,
+            Some(TearingRule::On | TearingRule::ClientHint)
+        )
+    })
 }
 
 /// Whether the client asked for async presentation of this surface with `wp-tearing-control-v1`.
@@ -9210,6 +9293,26 @@ fn has_async_hint(states: &SurfaceData) -> bool {
         .cached_state
         .get::<TearingControlSurfaceCachedState>();
     *state.current().presentation_hint() == PresentationHint::Async
+}
+
+/// Whether a frame for a commit that comes `now` is late for a VBlank, and can tear to show at
+/// once. Returns that VBlank, and when to start the redraw.
+///
+/// `target` is the next VBlank, and `last` the last one with a new frame. In the second half of a
+/// refresh, the next VBlank is near enough to show the whole frame then.
+fn late_tear(
+    now: Duration,
+    target: Duration,
+    refresh: Duration,
+    last: Duration,
+    commit_deadline: Duration,
+    blank: Duration,
+) -> Option<(Duration, Duration)> {
+    if now < target && now + commit_deadline > target {
+        return Some((target, now.max(target.saturating_sub(blank))));
+    }
+    let vblank = target.checked_sub(refresh)?;
+    (now < vblank + refresh / 2 && last + refresh / 2 < vblank).then_some((vblank, now))
 }
 
 /// How long to wait after a VBlank before redrawing, so that the redraw starts
@@ -9439,6 +9542,25 @@ mod render_times_tests {
         // and back porch follow.
         times.set_vrr(true, ms(16.67));
         assert_eq!(times.blank_before_deadline(), ms(0.6));
+    }
+
+    #[test]
+    fn late_frames_tear_once_and_frames_in_time_do_not() {
+        let refresh = ms(20.);
+        let tear = |now, target, last| {
+            super::late_tear(ms(now), ms(target), refresh, ms(last), ms(2.), ms(0.6))
+        };
+        // In time for the VBlank at 1020.
+        assert_eq!(tear(1017., 1020., 1000.), None);
+        // Too late for a normal flip: it goes out in the blank.
+        assert_eq!(tear(1018.5, 1020., 1000.), Some((ms(1020.), ms(1019.4))));
+        assert_eq!(tear(1019.7, 1020., 1000.), Some((ms(1020.), ms(1019.7))));
+        // After the VBlank, which had no frame.
+        assert_eq!(tear(1021., 1040., 1000.), Some((ms(1020.), ms(1021.))));
+        // That VBlank has its frame by now, so the next frame waits for its own.
+        assert_eq!(tear(1021., 1040., 1020.), None);
+        // The next VBlank is near.
+        assert_eq!(tear(1031., 1040., 1000.), None);
     }
 
     #[test]

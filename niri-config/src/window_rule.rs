@@ -110,6 +110,8 @@ pub enum TearingRule {
     On,
     /// Like `On`, but only while the window asks for it with `wp-tearing-control-v1`.
     ClientHint,
+    /// Tear only for a frame that is late for its VBlank.
+    AdaptiveVsync,
 }
 
 /// Rules for popup surfaces.
@@ -239,7 +241,7 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for TearingRule {
         val: &knuffel::span::Spanned<knuffel::ast::Literal, S>,
         _ctx: &mut knuffel::decode::Context<S>,
     ) -> Result<TearingRule, DecodeError<S>> {
-        const ERROR: &str = "expected `true`, `\"client-hint\"`, or `false`";
+        const ERROR: &str = "expected `true`, `\"client-hint\"`, `\"adaptive-vsync\"`, or `false`";
         match &**val {
             knuffel::ast::Literal::Bool(b) => Ok(if *b {
                 TearingRule::On
@@ -251,6 +253,7 @@ impl<S: knuffel::traits::ErrorSpan> knuffel::DecodeScalar<S> for TearingRule {
                 "true" => Ok(TearingRule::On),
                 "false" => Ok(TearingRule::Off),
                 "client-hint" => Ok(TearingRule::ClientHint),
+                "adaptive-vsync" => Ok(TearingRule::AdaptiveVsync),
                 _ => Err(DecodeError::conversion(val, ERROR)),
             },
             _ => Err(DecodeError::conversion(val, ERROR)),

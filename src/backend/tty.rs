@@ -1982,11 +1982,13 @@ impl Tty {
         }
         output_state.last_drm_sequence = Some(meta.sequence);
 
-        if output_state.tearing != torn {
-            let what = if torn { "started" } else { "stopped" };
+        let late_for = output_state.late_for.take().filter(|_| torn);
+        let tearing = torn && late_for.is_none();
+        if output_state.tearing != tearing {
+            let what = if tearing { "started" } else { "stopped" };
             debug!("{name}: tearing {what}");
         }
-        let vblank_time = output_state.frame_shown(presentation_time, torn);
+        let vblank_time = output_state.frame_shown(presentation_time, torn, late_for);
 
         let needs_redraw = redraw_needed || output_state.unfinished_animations_remain;
         if needs_redraw {
@@ -2013,6 +2015,17 @@ impl Tty {
             .single_renderer(&self.primary_render_node)
             .ok()?;
         Some(f(renderer.as_gles_renderer()))
+    }
+
+    /// Whether an async page flip on this output can work now, going by the last ones.
+    pub fn can_flip_async(&self, output: &Output) -> bool {
+        let Some(tty_state) = output.user_data().get::<TtyOutputState>() else {
+            return false;
+        };
+        self.devices
+            .get(&tty_state.node)
+            .and_then(|device| device.surfaces.get(&tty_state.crtc))
+            .is_some_and(|surface| surface.async_flips.allowed(get_monotonic_time()))
     }
 
     pub fn primary_render_node(&mut self) -> Option<DrmNode> {

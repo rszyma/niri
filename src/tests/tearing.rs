@@ -27,6 +27,16 @@ fn may_tear(
     fullscreen: bool,
     presentation_state: RenderElementPresentationState,
 ) -> bool {
+    may_tear_when(rule, hint, fullscreen, presentation_state, false)
+}
+
+fn may_tear_when(
+    rule: &str,
+    hint: Option<PresentationHint>,
+    fullscreen: bool,
+    presentation_state: RenderElementPresentationState,
+    late: bool,
+) -> bool {
     // The second rule only makes the protocol available, whatever the first one is.
     let config = format!(
         "window-rule {{ {rule}; }}\n\
@@ -59,6 +69,7 @@ fn may_tear(
 
     let output = f.niri_output(1);
     let niri = f.niri();
+    niri.output_state.get_mut(&output).unwrap().late_for = late.then(get_monotonic_time);
     let mapped = niri.layout.windows().next().unwrap().1;
     let states = RenderElementStates {
         states: [(
@@ -110,8 +121,31 @@ fn only_fullscreen_direct_scanout_tears() {
 }
 
 #[test]
+fn adaptive_vsync_tears_only_for_late_frames() {
+    let rule = "allow-tearing \"adaptive-vsync\"";
+    let tearing = Some(PresentationHint::Async);
+    assert!(!may_tear(rule, None, true, ZERO_COPY));
+    assert!(!may_tear(rule, tearing, true, ZERO_COPY));
+    assert!(may_tear_when(rule, None, true, ZERO_COPY, true));
+    assert!(!may_tear_when(rule, None, true, RENDERED, true));
+    assert!(!may_tear_when(
+        "allow-tearing false",
+        None,
+        true,
+        ZERO_COPY,
+        true
+    ));
+}
+
+#[test]
 fn tearing_control_is_offered_once_a_rule_allows_tearing() {
     let mut f = Fixture::with_config(parse("window-rule { allow-tearing false; }"));
+    let id = f.add_client();
+    assert!(f.client(id).state.tearing_control.is_none());
+
+    // A late frame tears whether the client asks for it or not.
+    let config = parse("window-rule { allow-tearing \"adaptive-vsync\"; }");
+    f.niri_state().reload_config(Ok(config));
     let id = f.add_client();
     assert!(f.client(id).state.tearing_control.is_none());
 
@@ -133,14 +167,14 @@ fn render_delay_stops_while_tearing() {
     let state = niri.output_state.get_mut(&output).unwrap();
     state.frame_clock = FrameClock::new(Some(refresh), false);
 
-    let mut show = |torn| {
+    let mut show = |torn, late_for| {
         let state = niri.output_state.get_mut(&output).unwrap();
         state.redraw_state = RedrawState::Idle;
         state.render_start = None;
         if let Some(token) = state.render_delay_timer.take() {
             niri.event_loop.remove(token);
         }
-        let vblank = state.frame_shown(get_monotonic_time(), torn);
+        let vblank = state.frame_shown(get_monotonic_time(), torn, late_for);
         niri.schedule_after_vblank(&output, vblank, true, true);
 
         let state = &niri.output_state[&output];
@@ -152,8 +186,10 @@ fn render_delay_stops_while_tearing() {
     let held_back = (true, false, false);
     // At once, and not measured.
     let at_once = (false, true, false);
-    assert_eq!(show(false), held_back);
-    assert_eq!(show(true), at_once);
-    assert_eq!(show(true), at_once);
-    assert_eq!(show(false), held_back);
+    assert_eq!(show(false, None), held_back);
+    assert_eq!(show(true, None), at_once);
+    assert_eq!(show(true, None), at_once);
+    assert_eq!(show(false, None), held_back);
+    // A late frame stands in for the one of its VBlank, so the next one is paced.
+    assert_eq!(show(true, Some(get_monotonic_time())), held_back);
 }

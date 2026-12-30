@@ -710,6 +710,7 @@ This gives the lowest latency for games that draw many more frames than the refr
 
 - `true`: tear, whether the window asks for it or not.
 - `"client-hint"`: tear only while the window asks for it through the `wp-tearing-control-v1` protocol, as Vulkan games can do when VSync is off in their settings.
+- `"adaptive-vsync"`: tear only for a frame that is late for its VBlank, instead of showing the old frame for a whole refresh more. Frames in time do not tear. This is like "Adaptive VSync" of the NVIDIA driver on Windows. It is not Adaptive-Sync, which is another name for variable refresh rate.
 - `false`: never tear, even if the window asks for it. This is the default.
 
 ```kdl
@@ -728,7 +729,10 @@ Tearing needs a driver with async page flips for atomic modesetting, and Linux 6
 The driver can still refuse them, for example for some buffer formats.
 Then the frame is shown at the next VBlank, niri logs a warning, and it tries to tear again a second later, or after a longer pause when that keeps happening.
 
-While the window tears, frame callbacks come as fast as the display takes new frames, so a game with VSync on can draw faster than the refresh rate.
+With `"adaptive-vsync"`, a frame that comes in the first half of a refresh tears if the VBlank before it had no new frame. So a game that draws fewer frames than the refresh rate tears often.
+It has no effect with variable refresh rate, where the display waits for a late frame.
+
+While the window tears with the other values, frame callbacks come as fast as the display takes new frames, so a game with VSync on can draw faster than the refresh rate.
 The `max-render-time` debug option has no effect in that time, and works as before once the window stops tearing.
 With variable refresh rate, frames that come slower than the highest refresh rate of the display usually do not tear.
 
