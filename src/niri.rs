@@ -6480,7 +6480,11 @@ impl Niri {
             return false;
         };
         let wait = start.saturating_sub(now);
-        if !wait.is_zero() && matches!(state.redraw_state, RedrawState::Queued) {
+        if !wait.is_zero() {
+            // A redraw without damage may have just started this timer. The held one replaces it.
+            if let RedrawState::WaitingForEstimatedVBlankAndQueued(token) = state.redraw_state {
+                self.event_loop.remove(token);
+            }
             self.queue_delayed_redraw(output, wait, true);
             let state = self.output_state.get_mut(output).unwrap();
             state.late_redraw = LateRedraw::Held(start);

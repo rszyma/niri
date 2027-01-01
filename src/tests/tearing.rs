@@ -4,12 +4,13 @@ use niri_config::Config;
 use smithay::backend::renderer::element::{
     Id, RenderElementPresentationState, RenderElementState, RenderElementStates,
 };
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_protocols::wp::tearing_control::v1::client::wp_tearing_control_v1::PresentationHint;
 use smithay::wayland::seat::WaylandFocus as _;
 
 use super::*;
 use crate::frame_clock::FrameClock;
-use crate::niri::RedrawState;
+use crate::niri::{QueuedFrame, RedrawState};
 use crate::utils::get_monotonic_time;
 
 const ZERO_COPY: RenderElementPresentationState = RenderElementPresentationState::ZeroCopy;
@@ -192,4 +193,87 @@ fn render_delay_stops_while_tearing() {
     assert_eq!(show(false, None), held_back);
     // A late frame stands in for the one of its VBlank, so the next one is paced.
     assert_eq!(show(true, Some(get_monotonic_time())), held_back);
+}
+
+/// Redraws for a commit 30 ms before the blank, which is too late for a normal flip.
+fn redraw_for_late_commit(after_redraw_without_damage: bool) -> RedrawState {
+    let ms = Duration::from_millis;
+    let mut f = Fixture::with_config(parse(
+        "window-rule { allow-tearing \"adaptive-vsync\"; }\ndebug { max-render-time 1; }",
+    ));
+    f.add_output(1, (1920, 1080));
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.set_fullscreen(None);
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.set_size(1920, 1080);
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+    f.niri_complete_animations();
+
+    let output = f.niri_output(1);
+    let state = f.niri_state();
+    state.backend.headless().async_flips = true;
+    let niri = &mut state.niri;
+    let now = get_monotonic_time();
+    let token = niri
+        .event_loop
+        .insert_source(Timer::from_duration(ms(50)), |_, _, _| TimeoutAction::Drop)
+        .unwrap();
+
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    if let Some(token) = output_state.render_delay_timer.take() {
+        niri.event_loop.remove(token);
+    }
+    output_state.render_start = None;
+    output_state.frame_clock = FrameClock::new(Some(ms(100)), false);
+    output_state.frame_clock.presented(now - ms(50));
+    output_state.render_times.set_blank(ms(20), ms(20));
+    output_state.render_times.record_commit_redraw(now, ms(50));
+    output_state.render_times.record_queued(QueuedFrame {
+        window: None,
+        commit: None,
+        start: now - ms(51),
+        queued: now - ms(51),
+        delayed: false,
+        direct_scanout: true,
+        torn: false,
+    });
+    output_state.render_times.record_shown(Some(now - ms(50)));
+    output_state.redraw_state = if after_redraw_without_damage {
+        RedrawState::WaitingForEstimatedVBlankAndQueued(token)
+    } else {
+        RedrawState::Queued
+    };
+
+    niri.redraw_queued_outputs(&mut state.backend);
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    assert_eq!(
+        output_state.render_delay_timer.is_some(),
+        matches!(
+            output_state.redraw_state,
+            RedrawState::WaitingForVBlank { .. }
+        )
+    );
+    std::mem::take(&mut output_state.redraw_state)
+}
+
+#[test]
+fn late_frame_waits_for_the_blank() {
+    for after_redraw_without_damage in [false, true] {
+        let state = redraw_for_late_commit(after_redraw_without_damage);
+        assert!(
+            matches!(
+                state,
+                RedrawState::WaitingForVBlank {
+                    redraw_needed: true
+                }
+            ),
+            "after a redraw without damage: {after_redraw_without_damage}, {state:?}"
+        );
+    }
 }

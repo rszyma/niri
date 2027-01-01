@@ -202,7 +202,7 @@ impl Backend {
         match self {
             Backend::Tty(tty) => tty.can_flip_async(output),
             Backend::Winit(_) => false,
-            Backend::Headless(_) => false,
+            Backend::Headless(headless) => headless.async_flips,
         }
     }
 

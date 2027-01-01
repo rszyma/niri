@@ -27,6 +27,8 @@ use crate::utils::{get_monotonic_time, logical_output};
 pub struct Headless {
     renderer: Option<GlesRenderer>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
+    /// What `can_flip_async()` returns.
+    pub async_flips: bool,
 }
 
 impl Headless {
@@ -34,6 +36,7 @@ impl Headless {
         Self {
             renderer: None,
             ipc_outputs: Default::default(),
+            async_flips: false,
         }
     }
 
