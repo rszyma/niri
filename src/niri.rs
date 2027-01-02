@@ -5284,6 +5284,10 @@ impl Niri {
         }) {
             trace!("redrawing output");
             let output = output.clone();
+
+            // Rendering takes a while, so send what is queued (such as input events) first.
+            self.display_handle.flush_clients().unwrap();
+
             self.redraw(backend, &output);
         }
     }
