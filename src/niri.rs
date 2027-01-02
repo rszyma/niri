@@ -97,7 +97,7 @@ use smithay::wayland::keyboard_shortcuts_inhibit::{
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraintsState};
 use smithay::wayland::pointer_gestures::PointerGesturesState;
-use smithay::wayland::presentation::PresentationState;
+use smithay::wayland::presentation::{wp_presentation_feedback, PresentationState};
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::security_context::SecurityContextState;
 use smithay::wayland::selection::data_device::{set_data_device_selection, DataDeviceState};
@@ -7433,12 +7433,25 @@ impl Niri {
             );
         }
 
+        // With VRR, a fullscreen window sets the pace of the output.
+        let fullscreen = self
+            .layout
+            .monitor_for_output(output)
+            .and_then(|mon| mon.fullscreen_window_above_top_layer())
+            .map(|mapped| mapped.id());
+
         for mapped in self.layout.windows_for_output(output) {
+            let rate = if Some(mapped.id()) == fullscreen {
+                wp_presentation_feedback::Kind::VariableRate
+            } else {
+                wp_presentation_feedback::Kind::empty()
+            };
+
             mapped.window.take_presentation_feedback(
                 &mut feedback,
                 surface_primary_scanout_output,
                 |surface, _| {
-                    surface_presentation_feedback_flags_from_states(
+                    rate | surface_presentation_feedback_flags_from_states(
                         surface,
                         None,
                         render_element_states,

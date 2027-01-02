@@ -17,12 +17,11 @@ use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::input::keyboard::KeyboardSource;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::LoopHandle;
-use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::platform::wayland::WindowAttributesWayland;
 use smithay::reexports::winit::window::WindowAttributes;
 use smithay::wayland::dmabuf::{DmabufFeedbackBuilder, DmabufGlobal};
-use smithay::wayland::presentation::Refresh;
+use smithay::wayland::presentation::{wp_presentation_feedback, Refresh};
 
 use super::{IpcOutputMap, OutputId, RenderResult};
 use crate::niri::{Niri, OutputRenderElements, RedrawState, State};
