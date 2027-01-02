@@ -722,8 +722,10 @@ window-rule {
 }
 ```
 
-The window only tears while it is fullscreen, niri shows its buffer directly on the display (direct scanout), and nothing else is visible on that output.
-As soon as something is above it, such as the mouse cursor, a notification or a pop-up, frames wait for the VBlank again, until it is gone.
+The window only tears while it is fullscreen, and no mouse cursor is visible on that output.
+With something above it, such as a notification, niri has to draw each frame itself, which costs GPU time and some latency, and the whole output tears.
+While niri animates something, frames wait for the VBlank.
+`"adaptive-vsync"` only tears when niri shows the buffer of the window directly on the display (direct scanout), so with nothing above it.
 
 Tearing needs a driver with async page flips for atomic modesetting, and Linux 6.11 or newer.
 The driver can still refuse them, for example for some buffer formats.

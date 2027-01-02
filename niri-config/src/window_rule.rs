@@ -117,7 +117,7 @@ impl VrrRule {
 pub enum TearingRule {
     /// Never tear.
     Off,
-    /// Tear whenever the window is fullscreen and scanned out directly.
+    /// Tear whenever the window is fullscreen.
     On,
     /// Like `On`, but only while the window asks for it with `wp-tearing-control-v1`.
     ClientHint,

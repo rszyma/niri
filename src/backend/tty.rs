@@ -2183,7 +2183,8 @@ impl Tty {
                     && res.cursor_element.is_none()
                     && res.overlay_elements.is_empty();
                 // An async flip can only change the primary plane.
-                let tear = only_scanout
+                let tear = res.cursor_element.is_none()
+                    && res.overlay_elements.is_empty()
                     && niri.may_tear(output, &res.states)
                     && surface.async_flips.allowed(now);
                 if tear {

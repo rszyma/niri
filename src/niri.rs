@@ -6849,8 +6849,8 @@ impl Niri {
             .unwrap_or(TearingRule::Off)
     }
 
-    /// Whether `output` shows a fullscreen window in direct scanout, going by the states of the
-    /// frame just rendered, which may tear.
+    /// Whether the frame just rendered for `output` may tear, going by its fullscreen window and
+    /// the states of its elements.
     pub fn may_tear(&self, output: &Output, render_element_states: &RenderElementStates) -> bool {
         let Some(mapped) = self
             .layout
@@ -6865,14 +6865,21 @@ impl Niri {
             return false;
         }
 
+        // A torn frame is followed by the next redraw at once, so an animation would redraw in a
+        // busy loop. Late frames are only detected for direct scanout.
+        let composited = rule != TearingRule::AdaptiveVsync
+            && !self.output_state[output].unfinished_animations_remain;
+
         let mut may_tear = false;
         mapped.window.with_surfaces(|surface, states| {
-            let zero_copy = render_element_states
+            let shown = render_element_states
                 .element_render_state(surface)
-                .is_some_and(|state| {
-                    state.presentation_state == RenderElementPresentationState::ZeroCopy
+                .is_some_and(|state| match state.presentation_state {
+                    RenderElementPresentationState::ZeroCopy => true,
+                    RenderElementPresentationState::Rendering { .. } => composited,
+                    RenderElementPresentationState::Skipped => false,
                 });
-            if zero_copy {
+            if shown {
                 may_tear |= rule != TearingRule::ClientHint || has_async_hint(states);
             }
         });

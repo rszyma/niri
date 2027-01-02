@@ -17,6 +17,7 @@ use crate::utils::get_monotonic_time;
 const ZERO_COPY: RenderElementPresentationState = RenderElementPresentationState::ZeroCopy;
 const RENDERED: RenderElementPresentationState =
     RenderElementPresentationState::Rendering { reason: None };
+const SKIPPED: RenderElementPresentationState = RenderElementPresentationState::Skipped;
 
 fn parse(config: &str) -> Config {
     Config::parse_mem(config).unwrap()
@@ -38,6 +39,17 @@ fn may_tear_when(
     fullscreen: bool,
     presentation_state: RenderElementPresentationState,
     late: bool,
+) -> bool {
+    may_tear_with(rule, hint, fullscreen, presentation_state, late, false)
+}
+
+fn may_tear_with(
+    rule: &str,
+    hint: Option<PresentationHint>,
+    fullscreen: bool,
+    presentation_state: RenderElementPresentationState,
+    late: bool,
+    animating: bool,
 ) -> bool {
     // The second rule only makes the protocol available, whatever the first one is.
     let config = format!(
@@ -71,7 +83,9 @@ fn may_tear_when(
 
     let output = f.niri_output(1);
     let niri = f.niri();
-    niri.output_state.get_mut(&output).unwrap().late_for = late.then(get_monotonic_time);
+    let output_state = niri.output_state.get_mut(&output).unwrap();
+    output_state.late_for = late.then(get_monotonic_time);
+    output_state.unfinished_animations_remain = animating;
     let mapped = niri.layout.windows().next().unwrap().1;
     let states = RenderElementStates {
         states: [(
@@ -117,9 +131,19 @@ fn rule_and_client_hint_decide_tearing() {
 }
 
 #[test]
-fn only_fullscreen_direct_scanout_tears() {
-    assert!(!may_tear("allow-tearing true", None, false, ZERO_COPY));
-    assert!(!may_tear("allow-tearing true", None, true, RENDERED));
+fn only_visible_fullscreen_window_tears() {
+    let rule = "allow-tearing true";
+    for (state, expected) in [(ZERO_COPY, true), (RENDERED, true), (SKIPPED, false)] {
+        assert_eq!(may_tear(rule, None, true, state), expected, "{state:?}");
+        assert!(!may_tear(rule, None, false, state), "{state:?}");
+    }
+}
+
+#[test]
+fn composited_frames_do_not_tear_during_animations() {
+    let rule = "allow-tearing true";
+    assert!(may_tear_with(rule, None, true, ZERO_COPY, false, true));
+    assert!(!may_tear_with(rule, None, true, RENDERED, false, true));
 }
 
 #[test]
