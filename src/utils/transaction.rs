@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use atomic::Ordering;
 use calloop::ping::{make_ping, Ping};
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::LoopHandle;
 use smithay::reexports::wayland_server::Client;
 use smithay::wayland::compositor::{Blocker, BlockerState};
+
+use crate::utils::event_loop::LoopHandle;
 
 /// Default time limit, after which the transaction completes.
 ///
@@ -83,7 +84,7 @@ impl Transaction {
     }
 
     /// Registers this transaction's deadline timer on an event loop.
-    pub fn register_deadline_timer<T: 'static>(&self, event_loop: &LoopHandle<'static, T>) {
+    pub fn register_deadline_timer(&self, event_loop: &LoopHandle<'static>) {
         let mut cell = self.deadline.borrow_mut();
         if let Deadline::NotRegistered(deadline) = *cell {
             let timer = Timer::from_deadline(deadline);

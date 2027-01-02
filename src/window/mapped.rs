@@ -2,7 +2,7 @@ use std::cell::{Cell, Ref, RefCell};
 use std::time::Duration;
 
 use calloop::timer::Timer;
-use calloop::{LoopHandle, RegistrationToken};
+use calloop::RegistrationToken;
 use niri_config::{Color, Config, CornerRadius, GradientInterpolation, WindowRule};
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::Kind;
@@ -30,7 +30,6 @@ use crate::layout::{
     ConfigureIntent, InteractiveResizeData, LayoutElement, LayoutElementRenderElement,
     LayoutElementRenderSnapshot, SizingMode,
 };
-use crate::niri::State;
 use crate::niri_render_elements;
 use crate::render_helpers::background_effect::BackgroundEffectElement;
 use crate::render_helpers::border::BorderRenderElement;
@@ -43,6 +42,7 @@ use crate::render_helpers::surface::{
 };
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::{background_effect, BakedBuffer, RenderCtx};
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::id::IdCounter;
 use crate::utils::transaction::Transaction;
 use crate::utils::{
@@ -636,7 +636,7 @@ impl Mapped {
     /// Marks the window as visible and drops the suspended XDG toplevel state.
     ///
     /// Returns `true` if the toplevel state was changed and it needs a configure.
-    pub fn mark_visible(&mut self, event_loop: &LoopHandle<'static, State>) -> bool {
+    pub fn mark_visible(&mut self, event_loop: &LoopHandle<'static>) -> bool {
         match std::mem::replace(&mut self.suspend, Suspend::Visible) {
             Suspend::Visible => return false,
             Suspend::AwaitingSuspension { timer } => {
@@ -658,7 +658,7 @@ impl Mapped {
     }
 
     /// Marks the window as invisible to track the suspended XDG toplevel state.
-    pub fn mark_invisible(&mut self, event_loop: &LoopHandle<'static, State>) {
+    pub fn mark_invisible(&mut self, event_loop: &LoopHandle<'static>) {
         match self.suspend {
             Suspend::Visible => (),
             Suspend::AwaitingSuspension { .. } | Suspend::Suspended => return,

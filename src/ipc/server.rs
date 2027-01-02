@@ -26,7 +26,7 @@ use smithay::input::pointer::{
     CursorIcon, CursorImageStatus, Focus, GrabStartData as PointerGrabStartData,
 };
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::{Interest, Mode, PostAction};
 use smithay::reexports::rustix::fs::unlink;
 use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::shell::wlr_layer::{KeyboardInteractivity, Layer};
@@ -36,6 +36,7 @@ use crate::handlers::image_copy_capture::{source_mapped_id, source_output};
 use crate::input::pick_window_grab::PickWindowGrab;
 use crate::layout::workspace::WorkspaceId;
 use crate::niri::State;
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{version, with_toplevel_role};
 use crate::window::Mapped;
 
@@ -49,11 +50,11 @@ pub struct IpcServer {
     /// This is `None` when creating `IpcServer` without a socket.
     pub socket_path: Option<PathBuf>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
-    event_stream_state: Rc<RefCell<EventStreamState>>,
+    pub event_stream_state: Rc<RefCell<EventStreamState>>,
 }
 
 struct ClientCtx {
-    event_loop: LoopHandle<'static, State>,
+    event_loop: LoopHandle<'static>,
     scheduler: Scheduler<()>,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
     event_streams: Rc<RefCell<Vec<EventStreamSender>>>,
@@ -73,7 +74,7 @@ struct EventStreamSender {
 
 impl IpcServer {
     pub fn start(
-        event_loop: &LoopHandle<'static, State>,
+        event_loop: &LoopHandle<'static>,
         wayland_socket_name: Option<&OsStr>,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("Ipc::start");
@@ -158,7 +159,7 @@ fn on_new_ipc_client(state: &mut State, stream: UnixStream) {
     let _span = tracy_client::span!("on_new_ipc_client");
     trace!("new IPC client connected");
 
-    let stream = match state.niri.event_loop.adapt_io(stream) {
+    let stream = match state.niri.event_loop.untracked().adapt_io(stream) {
         Ok(stream) => stream,
         Err(err) => {
             warn!("error making IPC stream async: {err:?}");

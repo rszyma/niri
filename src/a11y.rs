@@ -6,11 +6,11 @@ use accesskit::{
     TreeId, TreeInfo, TreeUpdate,
 };
 use accesskit_unix::Adapter;
-use calloop::LoopHandle;
 use niri_config::MruScope;
 
 use crate::layout::workspace::WorkspaceId;
-use crate::niri::{KeyboardFocus, Niri, State};
+use crate::niri::{KeyboardFocus, Niri};
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::with_toplevel_role;
 use crate::window::mapped::MappedId;
 
@@ -22,7 +22,7 @@ const ID_OVERVIEW: NodeId = NodeId(4);
 const ID_MRU: NodeId = NodeId(5);
 
 pub struct A11y {
-    event_loop: LoopHandle<'static, State>,
+    event_loop: LoopHandle<'static>,
     focus: NodeId,
     workspace_id: Option<WorkspaceId>,
     mru_selection: Option<MappedId>,
@@ -39,7 +39,7 @@ enum Msg {
 }
 
 impl A11y {
-    pub fn new(event_loop: LoopHandle<'static, State>) -> Self {
+    pub fn new(event_loop: LoopHandle<'static>) -> Self {
         Self {
             event_loop,
             focus: ID_ROOT,

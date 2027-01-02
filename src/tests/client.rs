@@ -740,6 +740,7 @@ impl Dispatch<WlSeat, ()> for State {
     ) {
         match event {
             wl_seat::Event::Capabilities { capabilities } => {
+                let _ = seat.get_pointer(qh, ());
                 let capabilities = capabilities.into_result().unwrap();
                 let data = state.seats.get_mut(seat).unwrap();
 
@@ -880,6 +881,7 @@ impl Dispatch<ZwlrLayerShellV1, ()> for State {
 
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerManagerV1);
 wayland_client::delegate_noop!(State: ZwlrVirtualPointerV1);
+wayland_client::delegate_noop!(State: ignore wayland_client::protocol::wl_pointer::WlPointer);
 
 impl Dispatch<WlSurface, ()> for State {
     fn event(

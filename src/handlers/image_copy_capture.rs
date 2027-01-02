@@ -7,7 +7,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::output::{Output, WeakOutput};
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::{Interest, Mode, PostAction};
 use smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer;
 use smithay::reexports::wayland_server::protocol::wl_pointer::WlPointer;
 use smithay::reexports::wayland_server::protocol::wl_shm;
@@ -27,6 +27,7 @@ use wayland_backend::server::Credentials;
 
 use crate::niri::{Niri, State};
 use crate::render_helpers::CaptureBuffer;
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_credentials_for_client, CastSessionId, CastStreamId};
 use crate::window::mapped::{Mapped, MappedId};
 
@@ -237,13 +238,13 @@ pub fn capture_buffer(buffer: &WlBuffer, size: Size<i32, BufferCoords>) -> Optio
 /// Finishes a frame, waiting for `sync_point` first if the render is still in flight.
 ///
 /// Like `Screencopy::submit_after_sync()`.
-pub fn frame_success_after_sync<T>(
+pub fn frame_success_after_sync(
     frame: Frame,
     transform: Transform,
     damage: Vec<Rectangle<i32, BufferCoords>>,
     presented: Duration,
     sync_point: SyncPoint,
-    event_loop: &LoopHandle<'static, T>,
+    event_loop: &LoopHandle<'static>,
 ) {
     let Some(sync_fd) = sync_point.export() else {
         frame.success(transform, damage, presented);

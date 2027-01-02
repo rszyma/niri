@@ -6,13 +6,14 @@
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
-use calloop::{LoopHandle, RegistrationToken};
+use calloop::RegistrationToken;
 
 use crate::niri::State;
+use crate::utils::event_loop::LoopHandle;
 
 #[derive(Debug)]
 pub struct VBlankThrottle {
-    event_loop: LoopHandle<'static, State>,
+    event_loop: LoopHandle<'static>,
     last_vblank_timestamp: Option<Duration>,
     throttle_timer_token: Option<RegistrationToken>,
     printed_warning: bool,
@@ -20,7 +21,7 @@ pub struct VBlankThrottle {
 }
 
 impl VBlankThrottle {
-    pub fn new(event_loop: LoopHandle<'static, State>, output_name: String) -> Self {
+    pub fn new(event_loop: LoopHandle<'static>, output_name: String) -> Self {
         Self {
             event_loop,
             last_vblank_timestamp: None,

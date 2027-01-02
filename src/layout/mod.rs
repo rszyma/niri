@@ -2909,6 +2909,16 @@ impl<W: LayoutElement> Layout<W> {
         false
     }
 
+    /// Whether nothing is moving on its own or being dragged, and the overview is closed.
+    pub fn is_settled(&self) -> bool {
+        self.dnd.is_none()
+            && self.interactive_move.is_none()
+            && !self.overview_open
+            && self.overview_progress.is_none()
+            && !self.are_animations_ongoing(None)
+            && !self.monitors().any(|mon| mon.are_transitions_ongoing())
+    }
+
     pub fn update_render_elements(&mut self, output: Option<&Output>) {
         let _span = tracy_client::span!("Layout::update_render_elements");
 

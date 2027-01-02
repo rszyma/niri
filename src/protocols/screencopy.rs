@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use calloop::generic::Generic;
-use calloop::{Interest, LoopHandle, Mode, PostAction};
+use calloop::{Interest, Mode, PostAction};
 use smithay::backend::allocator::{Buffer, Fourcc};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::sync::SyncPoint;
@@ -24,6 +24,7 @@ use zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1;
 
 use crate::protocols::EmptyData;
 use crate::render_helpers::CaptureBuffer;
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_credentials_for_client, get_monotonic_time, CastSessionId, CastStreamId};
 
 const VERSION: u32 = 3;
@@ -688,11 +689,11 @@ impl Screencopy {
         self.submitted = true;
     }
 
-    pub fn submit_after_sync<T>(
+    pub fn submit_after_sync(
         self,
         y_invert: bool,
         sync_point: SyncPoint,
-        event_loop: &LoopHandle<'_, T>,
+        event_loop: &LoopHandle<'static>,
     ) {
         let timestamp = get_monotonic_time();
         match sync_point.export() {

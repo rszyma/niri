@@ -16,7 +16,6 @@ use smithay::backend::renderer::{Color32F, DebugFlags, ImportDma, ImportEgl, Ren
 use smithay::backend::winit::{self, WinitEvent, WinitGraphicsBackend};
 use smithay::input::keyboard::KeyboardSource;
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::reexports::calloop::LoopHandle;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::platform::wayland::WindowAttributesWayland;
 use smithay::reexports::winit::window::WindowAttributes;
@@ -27,6 +26,7 @@ use super::{IpcOutputMap, OutputId, RenderResult};
 use crate::niri::{Niri, OutputRenderElements, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_monotonic_time, logical_output, WinitScale};
 
 pub struct Winit {
@@ -44,7 +44,7 @@ pub struct Winit {
 impl Winit {
     pub fn new(
         config: Rc<RefCell<Config>>,
-        event_loop: LoopHandle<State>,
+        event_loop: LoopHandle<'static>,
     ) -> Result<Self, winit::Error> {
         let _span = tracy_client::span!("Winit::new");
 

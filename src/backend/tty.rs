@@ -44,7 +44,7 @@ use smithay::backend::udev::{self, UdevBackend, UdevEvent};
 use smithay::desktop::utils::OutputPresentationFeedback;
 use smithay::output::{Mode, Output, OutputModeSource, PhysicalProperties};
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::{Dispatcher, LoopHandle, RegistrationToken};
+use smithay::reexports::calloop::{Dispatcher, RegistrationToken};
 use smithay::reexports::drm::control::atomic::AtomicModeReq;
 use smithay::reexports::drm::control::dumbbuffer::DumbBuffer;
 use smithay::reexports::drm::control::{
@@ -73,6 +73,7 @@ use crate::protocols::presentation_deadline::DeadlineFeedbacks;
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::renderer::AsGlesRenderer;
 use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
 
 // When copying from rendering Nvidia dGPU to target iGPU,
@@ -488,7 +489,7 @@ struct ConnectorProperties<'a> {
 impl Tty {
     pub fn new(
         config: Rc<RefCell<Config>>,
-        event_loop: LoopHandle<'static, State>,
+        event_loop: LoopHandle<'static>,
     ) -> anyhow::Result<Self> {
         let _span = tracy_client::span!("Tty::new");
 
@@ -502,9 +503,11 @@ impl Tty {
         let udev_backend =
             UdevBackend::new(session.seat()).context("error creating a udev backend")?;
         let udev_dispatcher = Dispatcher::new(udev_backend, move |event, _, state: &mut State| {
+            state.niri.request_refresh();
             state.backend.tty().on_udev_event(&mut state.niri, event);
         });
         event_loop
+            .untracked()
             .register_dispatcher(udev_dispatcher.clone())
             .unwrap();
 
@@ -525,7 +528,9 @@ impl Tty {
         }
 
         let input_backend = LibinputInputBackend::new(libinput.clone());
+        // process_input_event() requests the refresh, except for motion that does not need it.
         event_loop
+            .untracked()
             .insert_source(input_backend, |mut event, _, state| {
                 state.process_libinput_event(&mut event);
                 state.process_input_event(event);

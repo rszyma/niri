@@ -44,7 +44,7 @@ use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::ExportMem;
 use smithay::output::{Output, OutputModeSource};
 use smithay::reexports::calloop::generic::Generic;
-use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
+use smithay::reexports::calloop::{Interest, Mode, PostAction};
 use smithay::reexports::gbm::Modifier;
 use smithay::reexports::rustix::fd::OwnedFd;
 use smithay::reexports::rustix::fs::{
@@ -54,12 +54,13 @@ use smithay::utils::{DeviceFd, Logical, Physical, Point, Scale, Size, Transform}
 use zbus::object_server::SignalEmitter;
 
 use crate::dbus::mutter_screen_cast::{self, CursorMode};
-use crate::niri::{CastTarget, State};
+use crate::niri::CastTarget;
 use crate::render_helpers::{
     clear_dmabuf, encompassing_geo, render_and_download, render_and_download_with_damage,
     render_to_dmabuf,
 };
 use crate::screencasting::CastRenderElement;
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
 
 mod shm_mapping;
@@ -84,7 +85,7 @@ pub struct PipeWire {
     _context: ContextRc,
     pub core: CoreRc,
     pub token: RegistrationToken,
-    event_loop: LoopHandle<'static, State>,
+    event_loop: LoopHandle<'static>,
     to_niri: calloop::channel::Sender<PwToNiri>,
 }
 
@@ -95,7 +96,7 @@ pub enum PwToNiri {
 }
 
 pub struct Cast {
-    event_loop: LoopHandle<'static, State>,
+    event_loop: LoopHandle<'static>,
     pub session_id: CastSessionId,
     pub stream_id: CastStreamId,
     // Listener is dropped before Stream to prevent a use-after-free.
@@ -352,7 +353,7 @@ macro_rules! make_params {
 
 impl PipeWire {
     pub fn new(
-        event_loop: LoopHandle<'static, State>,
+        event_loop: LoopHandle<'static>,
         to_niri: calloop::channel::Sender<PwToNiri>,
     ) -> anyhow::Result<Self> {
         let main_loop = MainLoopRc::new(None).context("error creating MainLoop")?;

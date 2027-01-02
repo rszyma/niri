@@ -58,9 +58,7 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::{self, Output, OutputModeSource, PhysicalProperties, Subpixel, WeakOutput};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
-use smithay::reexports::calloop::{
-    Interest, LoopHandle, LoopSignal, Mode, PostAction, RegistrationToken,
-};
+use smithay::reexports::calloop::{Interest, LoopSignal, Mode, PostAction, RegistrationToken};
 use smithay::reexports::wayland_protocols::ext::session_lock::v1::server::ext_session_lock_v1::ExtSessionLockV1;
 use smithay::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::PresentationHint;
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::WmCapabilities;
@@ -123,7 +121,6 @@ use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xdg_foreign::XdgForeignState;
 use wayland_server::protocol::wl_output::WlOutput;
 
-#[cfg(feature = "dbus")]
 use crate::a11y::A11y;
 use crate::animation::Clock;
 use crate::backend::tty::SurfaceDmabufFeedback;
@@ -190,6 +187,8 @@ use crate::ui::hotkey_overlay::HotkeyOverlay;
 use crate::ui::mru::{MruCloseRequest, WindowMruUi, WindowMruUiRenderElement};
 use crate::ui::screen_transition::{self, ScreenTransition};
 use crate::ui::screenshot_ui::{OutputScreenshot, ScreenshotUi, ScreenshotUiRenderElement};
+#[cfg(feature = "dbus")]
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::scale::{closest_representable_scale, guess_monitor_scale};
 use crate::utils::spawning::{self, CHILD_DISPLAY, CHILD_ENV};
 use crate::utils::vblank_throttle::VBlankThrottle;
@@ -232,7 +231,13 @@ pub struct Niri {
 
     pub config_file_watcher: Option<Watcher>,
 
-    pub event_loop: LoopHandle<'static, State>,
+    pub event_loop: LoopHandle<'static>,
+    /// Number of upcoming iterations that need a full refresh.
+    pub refreshes_needed: u8,
+    /// Whether this iteration handled pointer motion that does not need a full refresh.
+    pub handled_plain_motion: bool,
+    /// Whether nothing was animating or being dragged as of the last full refresh.
+    pub is_settled: bool,
     pub scheduler: Scheduler<()>,
     pub stop_signal: LoopSignal,
     pub display_handle: DisplayHandle,
@@ -1801,7 +1806,7 @@ pub struct State {
 impl State {
     pub fn new(
         config: Config,
-        event_loop: LoopHandle<'static, State>,
+        event_loop: calloop::LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
         headless: bool,
@@ -1809,6 +1814,8 @@ impl State {
         is_session_instance: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let _span = tracy_client::span!("State::new");
+
+        let event_loop = LoopHandle::new(event_loop);
 
         let config = Rc::new(RefCell::new(config));
 
@@ -1860,13 +1867,30 @@ impl State {
     pub fn refresh_and_flush_clients(&mut self) {
         let _span = tracy_client::span!("State::refresh_and_flush_clients");
 
-        self.refresh();
+        // The mouse can wake us up thousands of times per second, so don't refresh everything when
+        // nothing but the pointer location changed.
+        let handled_plain_motion = mem::take(&mut self.niri.handled_plain_motion);
+        let skip_refresh = handled_plain_motion && self.niri.refreshes_needed == 0;
+        if skip_refresh {
+            self.niri.refresh_pointer_outputs();
+            self.niri.refresh_image_copy_cursor_sessions();
+        } else {
+            if !handled_plain_motion {
+                self.niri.request_refresh();
+            }
+            self.refresh();
+            self.niri.refreshes_needed = self.niri.refreshes_needed.saturating_sub(1);
+        }
 
         // Advance animations to the current time (not target render time) before rendering outputs
         // in order to clear completed animations and render elements. Even if we're not rendering,
         // it's good to advance every now and then so the workspace clean-up and animations don't
         // build up (the 1 second frame callback timer will call this line).
         self.niri.advance_animations();
+
+        if !skip_refresh {
+            self.niri.update_is_settled();
+        }
 
         self.niri.redraw_queued_outputs(&mut self.backend);
 
@@ -3659,7 +3683,7 @@ fn reset_damage_tracker_if_changed(
 impl Niri {
     pub fn new(
         config: Rc<RefCell<Config>>,
-        event_loop: LoopHandle<'static, State>,
+        event_loop: LoopHandle<'static>,
         stop_signal: LoopSignal,
         display: Display<State>,
         backend: &Backend,
@@ -3732,7 +3756,8 @@ impl Niri {
         let pointer_gestures_state = PointerGesturesState::new::<State>(&display_handle);
         let relative_pointer_state = RelativePointerManagerState::new::<State>(&display_handle);
         let pointer_constraints_state = PointerConstraintsState::new::<State>(&display_handle);
-        let idle_notifier_state = IdleNotifierState::new(&display_handle, event_loop.clone());
+        let idle_notifier_state =
+            IdleNotifierState::new(&display_handle, event_loop.untracked().clone());
         let idle_inhibit_manager_state = IdleInhibitManagerState::new::<State>(&display_handle);
         let data_device_state = DataDeviceState::new::<State>(&display_handle);
         let primary_selection_state =
@@ -3844,7 +3869,7 @@ impl Niri {
         }
 
         keyboard.set_compositor_side_repeat(true);
-        let key_repeat = KeyRepeat::new(event_loop.clone());
+        let key_repeat = KeyRepeat::new(event_loop.untracked().clone());
 
         seat.add_pointer();
 
@@ -3966,6 +3991,9 @@ impl Niri {
             config_file_watcher: None,
 
             event_loop,
+            refreshes_needed: 0,
+            handled_plain_motion: false,
+            is_settled: false,
             scheduler,
             stop_signal,
             socket_name,
@@ -5289,6 +5317,9 @@ impl Niri {
             self.display_handle.flush_clients().unwrap();
 
             self.redraw(backend, &output);
+
+            // The redraw updates primary scanout outputs, which the refresh uses.
+            self.request_refresh();
         }
     }
 
@@ -5723,6 +5754,21 @@ impl Niri {
         for output in outputs {
             self.queue_redraw(&output);
         }
+    }
+
+    /// Requests a full refresh in this iteration and the next one.
+    ///
+    /// Two, because some refresh steps use the results of later ones.
+    pub fn request_refresh(&mut self) {
+        self.refreshes_needed = 2;
+    }
+
+    fn update_is_settled(&mut self) {
+        self.is_settled = self.layout.is_settled()
+            && !self
+                .mapped_layer_surfaces
+                .values()
+                .any(|mapped| mapped.are_animations_ongoing());
     }
 
     pub fn advance_animations(&mut self) {
@@ -9046,17 +9092,20 @@ impl Niri {
         }
     }
 
+    /// Returns whether the focus could have changed.
     pub fn handle_focus_follows_mouse(
         &mut self,
         prev_location: Point<f64, Logical>,
         new_focus: &PointContents,
-    ) {
+    ) -> bool {
+        let mut changed = false;
+
         let Some(ffm) = self.config.borrow().input.focus_follows_mouse else {
-            return;
+            return changed;
         };
 
         if self.window_mru_ui.is_open() {
-            return;
+            return changed;
         }
 
         // Recompute the current pointer focus because we don't update it during animations.
@@ -9065,12 +9114,13 @@ impl Niri {
         if let Some(output) = &new_focus.output {
             if current_focus.output.as_ref() != Some(output) {
                 self.layout.focus_output(output);
+                changed = true;
             }
         }
 
         // Skip focusing the window/layer when outputs-only=true
         if let Some(true) = ffm.outputs_only {
-            return;
+            return changed;
         }
 
         if let Some(window) = &new_focus.window {
@@ -9084,29 +9134,33 @@ impl Niri {
                         is_tab_indicator: true
                     }
                 ) {
-                    return;
+                    return changed;
                 }
 
                 if !self.layout.should_trigger_focus_follows_mouse_on(window) {
-                    return;
+                    return changed;
                 }
 
                 if let Some(threshold) = ffm.max_scroll_amount {
                     if self.layout.scroll_amount_to_activate(window) > threshold.0 {
-                        return;
+                        return changed;
                     }
                 }
 
                 self.layout.activate_window_without_raising(window);
                 self.layer_shell_on_demand_focus = None;
+                changed = true;
             }
         }
 
         if let Some(layer) = &new_focus.layer {
             if current_focus.layer.as_ref() != Some(layer) {
                 self.layer_shell_on_demand_focus = Some(layer.clone());
+                changed = true;
             }
         }
+
+        changed
     }
 
     pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {

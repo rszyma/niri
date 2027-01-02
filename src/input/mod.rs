@@ -184,7 +184,8 @@ impl State {
         // Make sure some logic like workspace clean-up has a chance to run before doing actions.
         self.niri.advance_animations();
 
-        if self.niri.monitors_active {
+        let monitors_were_active = self.niri.monitors_active;
+        if monitors_were_active {
             // Notify the idle-notifier of activity.
             if should_notify_activity(&event) {
                 self.niri.notify_activity();
@@ -211,12 +212,13 @@ impl State {
             self.niri.exit_confirm_dialog.is_open() && should_hide_exit_confirm_dialog(&event);
 
         let mut consumed_by_a11y = false;
+        let mut is_plain_motion = false;
         use InputEvent::*;
         match event {
             DeviceAdded { device } => self.on_device_added(device),
             DeviceRemoved { device } => self.on_device_removed(device),
             Keyboard { event } => self.on_keyboard::<I>(event, &mut consumed_by_a11y),
-            PointerMotion { event } => self.on_pointer_motion::<I>(event),
+            PointerMotion { event } => is_plain_motion = self.on_pointer_motion::<I>(event),
             PointerMotionAbsolute { event } => self.on_pointer_motion_absolute::<I>(event),
             PointerButton { event } => self.on_pointer_button::<I>(event),
             PointerAxis { event } => self.on_pointer_axis::<I>(event),
@@ -239,6 +241,16 @@ impl State {
             TouchFrame { event } => self.on_touch_frame::<I>(event),
             SwitchToggle { event } => self.on_switch_toggle::<I>(event),
             Special(_) => (),
+        }
+
+        if is_plain_motion
+            && monitors_were_active
+            && !hide_hotkey_overlay
+            && !hide_exit_confirm_dialog
+        {
+            self.niri.handled_plain_motion = true;
+        } else {
+            self.niri.request_refresh();
         }
 
         // Don't hide overlays if consumed by a11y, so that you can use the screen reader
@@ -564,6 +576,8 @@ impl State {
                         event.state(),
                         time,
                         |state, key_code, time| {
+                            state.niri.request_refresh();
+
                             if state.niri.suppressed_keys.contains(&key_code) {
                                 return;
                             }
@@ -3053,14 +3067,15 @@ impl State {
         ))
     }
 
-    fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) {
+    /// Returns whether nothing that needs a full refresh changed.
+    fn on_pointer_motion<I: InputBackend>(&mut self, event: I::PointerMotionEvent) -> bool {
         let was_inside_hot_corner = self.niri.pointer_inside_hot_corner;
         // Any of the early returns here mean that the pointer is not inside the hot corner.
         self.niri.pointer_inside_hot_corner = false;
 
         // We need an output to be able to move the pointer.
         if self.niri.global_space.outputs().next().is_none() {
-            return;
+            return false;
         }
 
         let serial = SERIAL_COUNTER.next_serial();
@@ -3071,6 +3086,16 @@ impl State {
 
         // We have an output, so we can compute the new location and focus.
         let mut new_pos = pos + event.delta();
+
+        let is_plain = self.niri.is_settled
+            && !was_inside_hot_corner
+            && self.niri.pointer_visibility.is_visible()
+            && self.niri.tablet_cursor_location.is_none()
+            && !self.niri.screenshot_ui.is_open()
+            && !self.niri.window_mru_ui.is_open()
+            && pointer
+                .with_grab(|_, grab| grab.as_any().is::<ClickGrab<State>>())
+                .unwrap_or(true);
 
         // We received an event for the regular pointer, so show it now.
         self.niri.pointer_visibility = PointerVisibility::Visible;
@@ -3126,7 +3151,7 @@ impl State {
 
                 // I guess a redraw to hide the tablet cursor could be nice? Doesn't matter too
                 // much here I think.
-                return;
+                return is_plain;
             }
         }
 
@@ -3237,12 +3262,16 @@ impl State {
 
                 pointer.frame(self);
 
-                return;
+                return false;
             }
         }
 
-        if !pointer.is_grabbed() {
-            self.niri.handle_focus_follows_mouse(pos, &under);
+        let mut is_plain = is_plain && self.niri.pointer_contents == under;
+
+        // The stored contents are up to date unless something changed since the last refresh.
+        let is_same_focus = is_plain && self.niri.refreshes_needed == 0;
+        if !is_same_focus && !pointer.is_grabbed() {
+            is_plain &= !self.niri.handle_focus_follows_mouse(pos, &under);
         }
 
         self.niri.pointer_contents.clone_from(&under);
@@ -3303,6 +3332,8 @@ impl State {
         // Redraw to update the cursor position.
         // FIXME: redraw only outputs overlapping the cursor.
         self.niri.queue_redraw_all();
+
+        is_plain
     }
 
     fn on_pointer_motion_absolute<I: InputBackend>(

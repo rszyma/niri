@@ -3,7 +3,6 @@ use std::mem;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use calloop::LoopHandle;
 use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
@@ -18,6 +17,7 @@ use crate::dbus::mutter_screen_cast::{self, CursorMode, ScreenCastToNiri, Stream
 use crate::niri::{CastTarget, Niri, OutputRenderElements, PointerRenderElements, State};
 use crate::niri_render_elements;
 use crate::render_helpers::{RenderCtx, RenderTarget};
+use crate::utils::event_loop::LoopHandle;
 use crate::utils::{get_monotonic_time, CastSessionId, CastStreamId};
 use crate::window::mapped::{MappedId, WindowCastRenderElements};
 
@@ -51,7 +51,7 @@ pub struct PendingCast {
 }
 
 impl Screencasting {
-    pub fn new(event_loop: &LoopHandle<'static, State>) -> Self {
+    pub fn new(event_loop: &LoopHandle<'static>) -> Self {
         let pw_to_niri = {
             let (pw_to_niri, from_pipewire) = calloop::channel::channel();
             event_loop
