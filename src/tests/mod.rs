@@ -9,6 +9,7 @@ mod animations;
 mod binds;
 mod floating;
 mod fullscreen;
+mod key_repeat;
 mod layer_shell;
 mod pointer_motion;
 mod pointer_warping;

@@ -7,6 +7,8 @@ use calloop::generic::Generic;
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use niri_config::Config;
 use smithay::output::Output;
+use wayland_client::protocol::wl_seat::WlSeat;
+use wayland_client::Proxy as _;
 
 use super::client::{Client, ClientId};
 use super::server::Server;
@@ -96,6 +98,10 @@ impl Fixture {
     }
 
     pub fn add_client(&mut self) -> ClientId {
+        self.add_client_with_seat_version(WlSeat::interface().version)
+    }
+
+    pub fn add_client_with_seat_version(&mut self, max_seat_version: u32) -> ClientId {
         let (sock1, sock2) = UnixStream::pair().unwrap();
         self.niri().insert_client(NewClient {
             client: sock1,
@@ -103,7 +109,8 @@ impl Fixture {
             credentials_unknown: false,
         });
 
-        let client = Client::new(sock2);
+        let mut client = Client::new(sock2);
+        client.state.max_seat_version = max_seat_version;
         let id = client.id;
 
         let fd = client.event_loop.as_fd().try_clone_to_owned().unwrap();

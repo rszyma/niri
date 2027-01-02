@@ -398,6 +398,8 @@ pub struct Niri {
     pub bind_cooldown_timers: HashMap<Key, RegistrationToken>,
     pub bind_repeat_timer: Option<RegistrationToken>,
     pub key_repeat: KeyRepeat<State>,
+    /// Held key whose repeat is stopped until a client that wants it gets the focus.
+    pub paused_key_repeat: Option<Keycode>,
     pub keyboard_focus: KeyboardFocus,
     pub layer_shell_on_demand_focus: Option<LayerSurface>,
     pub idle_inhibiting_surfaces: HashSet<WlSurface>,
@@ -2635,6 +2637,7 @@ impl State {
 
             self.niri.keyboard_focus.clone_from(&focus);
             keyboard.set_focus(self, focus.into_surface(), SERIAL_COUNTER.next_serial());
+            self.resume_key_repeat();
 
             // FIXME: can be more granular.
             self.niri.queue_redraw_all();
@@ -2880,6 +2883,7 @@ impl State {
                     self.niri.event_loop.remove(token);
                 }
                 self.niri.key_repeat.stop();
+                self.niri.paused_key_repeat = None;
             }
         }
 
@@ -4074,6 +4078,7 @@ impl Niri {
             bind_cooldown_timers: HashMap::new(),
             bind_repeat_timer: Option::default(),
             key_repeat,
+            paused_key_repeat: None,
             presentation_state,
             tearing_control_state,
             security_context_state,
@@ -8763,6 +8768,7 @@ impl Niri {
             self.event_loop.remove(token);
         }
         self.key_repeat.stop();
+        self.paused_key_repeat = None;
     }
 
     pub fn should_ignore_power_key(&self) -> bool {

@@ -40,6 +40,7 @@ use smithay::input::{tablet, SeatHandler};
 use smithay::output::Output;
 use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::reexports::wayland_server::Resource as _;
 use smithay::utils::{Logical, Point, Rectangle, Transform, SERIAL_COUNTER};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitor;
 use smithay::wayland::pointer_constraints::{with_pointer_constraint, PointerConstraint};
@@ -570,29 +571,7 @@ impl State {
                 if !*consumed_by_a11y || !pressed {
                     // Past this point, a key press that doesn't make it to the client will end up
                     // in suppressed_keys, so we can start the compositor-side key repeat helper.
-                    this.niri.key_repeat.key_event(
-                        &keyboard,
-                        event.key_code(),
-                        event.state(),
-                        time,
-                        |state, key_code, time| {
-                            state.niri.request_refresh();
-
-                            if state.niri.suppressed_keys.contains(&key_code) {
-                                return;
-                            }
-
-                            let keyboard = state.niri.seat.get_keyboard().unwrap();
-                            let serial = SERIAL_COUNTER.next_serial();
-                            keyboard.input_repeat(
-                                state,
-                                key_code,
-                                serial,
-                                time,
-                                |_state, _mods, _keysym| FilterResult::<()>::Forward,
-                            );
-                        },
-                    );
+                    this.key_repeat_event(event.key_code(), event.state(), time);
                 }
 
                 let key_code = keysym.raw_code();
@@ -833,6 +812,65 @@ impl State {
                 self.start_bind_repeat(bind.clone());
             }
             self.handle_bind(bind, pressed, time);
+        }
+    }
+
+    fn key_repeat_event(&mut self, key_code: Keycode, key_state: KeyState, time: InputTime) {
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+
+        if key_state == KeyState::Pressed && keyboard.key_repeats(key_code) {
+            self.niri.paused_key_repeat = None;
+        }
+
+        self.niri.key_repeat.key_event(
+            &keyboard,
+            key_code,
+            key_state,
+            time,
+            |state, key_code, time| {
+                state.niri.request_refresh();
+
+                // Every repeat wakes up the event loop, so stop when nobody receives them.
+                if state.niri.suppressed_keys.contains(&key_code) {
+                    state.niri.key_repeat.stop();
+                    return;
+                }
+                if !state.focus_wants_key_repeat() {
+                    state.niri.key_repeat.stop();
+                    state.niri.paused_key_repeat = Some(key_code);
+                    return;
+                }
+
+                let keyboard = state.niri.seat.get_keyboard().unwrap();
+                let serial = SERIAL_COUNTER.next_serial();
+                keyboard.input_repeat(state, key_code, serial, time, |_state, _mods, _keysym| {
+                    FilterResult::<()>::Forward
+                });
+            },
+        );
+    }
+
+    /// Whether the focused client leaves key repeat to the compositor.
+    fn focus_wants_key_repeat(&self) -> bool {
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        let Some(client) = keyboard.current_focus().and_then(|s| s.client()) else {
+            return false;
+        };
+        let wants = keyboard
+            .client_keyboards(&client)
+            .any(|kbd| kbd.version() >= 10);
+        wants
+    }
+
+    pub fn resume_key_repeat(&mut self) {
+        if self.niri.paused_key_repeat.is_none() || !self.focus_wants_key_repeat() {
+            return;
+        }
+
+        let key_code = self.niri.paused_key_repeat.take().unwrap();
+        let keyboard = self.niri.seat.get_keyboard().unwrap();
+        if keyboard.pressed_keys().contains(&key_code) {
+            self.key_repeat_event(key_code, KeyState::Pressed, InputTime::now());
         }
     }
 

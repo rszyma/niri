@@ -59,6 +59,7 @@ pub struct State {
     pub outputs: HashMap<WlOutput, String>,
     pub surfaces: HashMap<WlSurface, Surface>,
     pub seats: HashMap<WlSeat, Seat>,
+    pub max_seat_version: u32,
 
     pub compositor: Option<WlCompositor>,
     pub xdg_wm_base: Option<XdgWmBase>,
@@ -262,6 +263,7 @@ impl Client {
             outputs: HashMap::new(),
             surfaces: HashMap::new(),
             seats: HashMap::new(),
+            max_seat_version: WlSeat::interface().version,
             compositor: None,
             xdg_wm_base: None,
             layer_shell: None,
@@ -681,7 +683,7 @@ impl Dispatch<WlRegistry, ()> for State {
                     let output = registry.bind(name, version, qh, ());
                     state.outputs.insert(output, String::new());
                 } else if interface == WlSeat::interface().name {
-                    let version = min(version, WlSeat::interface().version);
+                    let version = min(version, state.max_seat_version);
                     state
                         .seats
                         .insert(registry.bind(name, version, qh, ()), Seat::default());
