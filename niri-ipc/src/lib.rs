@@ -179,6 +179,9 @@ pub enum Response {
 pub struct OutputRenderTimes {
     /// Whether `max-render-time` is `"adaptive"`, so that niri learns the margin.
     pub adaptive: bool,
+    /// The settings behind these statistics, as they are now.
+    #[serde(default)]
+    pub settings: RenderSettings,
     /// Refresh interval, in microseconds.
     pub refresh_interval_us: Option<u64>,
     /// Whether VRR is active, so that late frames delay the VBlank instead of missing it.
@@ -314,6 +317,21 @@ pub struct FocusedWindow {
     pub id: u64,
     /// Application ID, if set.
     pub app_id: Option<String>,
+}
+
+/// The settings which decide when frames of an output are drawn and shown, written like in the
+/// config.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RenderSettings {
+    /// `max-render-time`: `"adaptive"`, or milliseconds, where `"0"` is off.
+    pub max_render_time: String,
+    /// `variable-refresh-rate` of the output: `"off"`, `"on"` or `"on-demand"`.
+    pub variable_refresh_rate: String,
+    /// The `variable-refresh-rate` window rule of the focused window, or `None` without one.
+    pub window_variable_refresh_rate: Option<String>,
+    /// The `allow-tearing` window rule of the focused window, or `None` without one.
+    pub window_allow_tearing: Option<String>,
 }
 
 /// A measured frame that missed its VBlank.

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use niri_config::debug::MaxRenderTime;
 use niri_config::Config;
 use smithay::backend::renderer::element::{
     Id, RenderElementPresentationState, RenderElementState, RenderElementStates,
@@ -276,4 +277,48 @@ fn late_frame_waits_for_the_blank() {
             "after a redraw without damage: {after_redraw_without_damage}, {state:?}"
         );
     }
+}
+
+#[test]
+fn render_times_tell_the_settings() {
+    let mut f = Fixture::with_config(parse(
+        r##"
+        output "headless-1" { variable-refresh-rate on-demand=true; }
+        debug { max-render-time "adaptive"; }
+        window-rule { allow-tearing "adaptive-vsync"; variable-refresh-rate "fullscreen-only"; }
+        "##,
+    ));
+    f.add_output(1, (1920, 1080));
+    f.add_output(2, (1920, 1080));
+    let settings =
+        |f: &mut Fixture, output: &str| f.niri().ipc_render_times()[output].settings.clone();
+
+    let without_window = settings(&mut f, "headless-1");
+    assert_eq!(without_window.max_render_time, "adaptive");
+    assert_eq!(without_window.variable_refresh_rate, "on-demand");
+    assert_eq!(without_window.window_allow_tearing, None);
+    assert_eq!(settings(&mut f, "headless-2").variable_refresh_rate, "off");
+
+    let id = f.add_client();
+    let window = f.client(id).create_window();
+    let surface = window.surface.clone();
+    window.commit();
+    f.roundtrip(id);
+    let window = f.client(id).window(&surface);
+    window.attach_new_buffer();
+    window.ack_last_and_commit();
+    f.double_roundtrip(id);
+
+    let with_window = settings(&mut f, "headless-1");
+    assert_eq!(
+        with_window.window_allow_tearing.as_deref(),
+        Some("adaptive-vsync")
+    );
+    assert_eq!(
+        with_window.window_variable_refresh_rate.as_deref(),
+        Some("fullscreen-only")
+    );
+
+    f.niri().config.borrow_mut().debug.max_render_time = MaxRenderTime::Ms(6.5);
+    assert_eq!(settings(&mut f, "headless-1").max_render_time, "6.5");
 }

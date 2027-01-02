@@ -1444,6 +1444,7 @@ impl RenderTimes {
         .map(|budget| budget + blank);
         niri_ipc::OutputRenderTimes {
             adaptive,
+            settings: niri_ipc::RenderSettings::default(),
             refresh_interval_us: refresh_interval.map(us),
             vrr: frame_clock.vrr(),
             vrr_slack_us: frame_clock.vrr().then(|| us(self.vrr_slack())),
@@ -1514,7 +1515,9 @@ impl Niri {
     }
 
     pub fn ipc_render_times(&self) -> HashMap<String, niri_ipc::OutputRenderTimes> {
-        let max_render_time = self.config.borrow().debug.max_render_time;
+        let config = self.config.borrow();
+        let max_render_time = config.debug.max_render_time;
+        let focused_rules = self.layout.focus().map(|mapped| mapped.rules());
         let focused_window = self.layout.focus().map(|mapped| niri_ipc::FocusedWindow {
             id: mapped.id().get(),
             app_id: with_toplevel_role(mapped.toplevel(), |role| role.app_id.clone()),
@@ -1533,7 +1536,28 @@ impl Niri {
         self.output_state
             .iter()
             .map(|(output, state)| {
+                let name = output.user_data().get::<OutputName>().unwrap();
+                let vrr = config.outputs.find(name);
+                let settings = niri_ipc::RenderSettings {
+                    max_render_time: match max_render_time {
+                        MaxRenderTime::Adaptive => "adaptive".to_owned(),
+                        MaxRenderTime::Ms(ms) => ms.to_string(),
+                    },
+                    variable_refresh_rate: match vrr {
+                        Some(output) if output.is_vrr_always_on() => "on",
+                        Some(output) if output.is_vrr_on_demand() => "on-demand",
+                        _ => "off",
+                    }
+                    .to_owned(),
+                    window_variable_refresh_rate: focused_rules
+                        .and_then(|rules| rules.variable_refresh_rate)
+                        .map(|rule| rule.as_str().to_owned()),
+                    window_allow_tearing: focused_rules
+                        .and_then(|rules| rules.allow_tearing)
+                        .map(|rule| rule.as_str().to_owned()),
+                };
                 let times = niri_ipc::OutputRenderTimes {
+                    settings,
                     tearing: state.tearing,
                     content_commits: self.focused_commits,
                     focused_window: focused_window.clone(),

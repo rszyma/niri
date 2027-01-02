@@ -102,6 +102,17 @@ pub enum VrrRule {
     FullscreenOnly,
 }
 
+impl VrrRule {
+    /// How it is written in the config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "false",
+            Self::On => "true",
+            Self::FullscreenOnly => "fullscreen-only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TearingRule {
     /// Never tear.
@@ -112,6 +123,18 @@ pub enum TearingRule {
     ClientHint,
     /// Tear only for a frame that is late for its VBlank.
     AdaptiveVsync,
+}
+
+impl TearingRule {
+    /// How it is written in the config.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "false",
+            Self::On => "true",
+            Self::ClientHint => "client-hint",
+            Self::AdaptiveVsync => "adaptive-vsync",
+        }
+    }
 }
 
 /// Rules for popup surfaces.

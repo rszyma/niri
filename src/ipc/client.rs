@@ -1193,6 +1193,7 @@ mod tests {
     fn render_times(frames: u64, missed: u64) -> OutputRenderTimes {
         OutputRenderTimes {
             adaptive: true,
+            settings: Default::default(),
             refresh_interval_us: Some(5556),
             vrr: false,
             vrr_slack_us: None,
