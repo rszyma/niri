@@ -1,4 +1,3 @@
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::time::Duration;
@@ -472,32 +471,30 @@ impl State {
 
 impl Niri {
     pub fn refresh_mapped_cast_outputs(&mut self) {
-        let mut seen = HashSet::new();
+        let mut known = 0;
         let mut output_changed = vec![];
 
-        self.layout.with_windows(|mapped, output, _, _| {
-            seen.insert(mapped.window.clone());
+        let mapped_cast_output = &mut self.casting.mapped_cast_output;
+        for (mon, mapped) in self.layout.windows() {
+            let output = mon.map(|mon| mon.output());
 
-            let Some(output) = output else {
-                return;
-            };
-
-            match self.casting.mapped_cast_output.entry(mapped.window.clone()) {
-                Entry::Occupied(mut entry) => {
-                    if entry.get() != output {
-                        entry.insert(output.clone());
-                        output_changed.push((mapped.id(), output.clone()));
-                    }
+            if let Some(cached) = mapped_cast_output.get_mut(&mapped.window) {
+                known += 1;
+                if let Some(output) = output.filter(|output| *output != cached) {
+                    cached.clone_from(output);
+                    output_changed.push((mapped.id(), output.clone()));
                 }
-                Entry::Vacant(entry) => {
-                    entry.insert(output.clone());
-                }
+            } else if let Some(output) = output {
+                known += 1;
+                mapped_cast_output.insert(mapped.window.clone(), output.clone());
             }
-        });
+        }
 
-        self.casting
-            .mapped_cast_output
-            .retain(|win, _| seen.contains(win));
+        // Only look for closed windows when there are any.
+        if known != mapped_cast_output.len() {
+            let seen: HashSet<_> = self.layout.windows().map(|(_, m)| &m.window).collect();
+            mapped_cast_output.retain(|win, _| seen.contains(win));
+        }
 
         let mut to_stop = vec![];
         for (id, out) in output_changed {

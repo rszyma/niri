@@ -110,28 +110,37 @@ pub fn refresh(state: &mut State) {
     let protocol_state = &mut state.niri.foreign_toplevel_state;
 
     // Handle closed windows.
-    protocol_state.toplevels.retain(|surface, data| {
-        if state.niri.layout.find_window_and_output(surface).is_some() {
-            return true;
-        }
+    let layout = &state.niri.layout;
+    let surfaces = || layout.windows().map(|(_, mapped)| mapped.toplevel().wl_surface());
+    let known = surfaces()
+        .filter(|surface| protocol_state.toplevels.contains_key(*surface))
+        .count();
+    if known != protocol_state.toplevels.len() {
+        let open: HashSet<_> = surfaces().cloned().collect();
+        protocol_state.toplevels.retain(|surface, data| {
+            if open.contains(surface) {
+                return true;
+            }
 
-        for instance in data.ext_list_instances.iter() {
-            instance.closed();
-        }
+            for instance in data.ext_list_instances.iter() {
+                instance.closed();
+            }
 
-        for instance in data.wlr_management_instances.keys() {
-            instance.closed();
-        }
+            for instance in data.wlr_management_instances.keys() {
+                instance.closed();
+            }
 
-        false
-    });
+            false
+        });
+    }
 
     // Handle new and existing windows.
     //
     // Save the focused window for last, this way when the focus changes, we will first deactivate
     // the previous window and only then activate the newly focused window.
     let mut focused = None;
-    state.niri.layout.with_windows(|mapped, output, _, _| {
+    for (mon, mapped) in layout.windows() {
+        let output = mon.map(|mon| mon.output());
         let toplevel = mapped.toplevel();
         let wl_surface = toplevel.wl_surface();
         with_toplevel_role_and_current(toplevel, |role, cur| {
@@ -154,7 +163,7 @@ pub fn refresh(state: &mut State) {
                 );
             }
         });
-    });
+    }
 
     // Finally, refresh the focused window.
     if let Some((identifier, window, output)) = focused {

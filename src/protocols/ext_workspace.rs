@@ -11,7 +11,7 @@
 //! - Workspace name: name for named workspaces, index for unnamed.
 
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 
 use arrayvec::ArrayVec;
@@ -95,21 +95,22 @@ pub fn refresh(state: &mut State) {
     let mut changed = false;
 
     // Remove workspaces that no longer exist (sending workspace_leave to workspace groups).
-    let mut seen_workspaces = HashMap::new();
-    for (mon, _, ws) in state.niri.layout.workspaces() {
-        let output = mon.map(|mon| mon.output());
-        seen_workspaces.insert(ws.id(), output);
+    let ids = || state.niri.layout.workspaces().map(|(_, _, ws)| ws.id());
+    let known = ids()
+        .filter(|id| protocol_state.workspaces.contains_key(id))
+        .count();
+    if known != protocol_state.workspaces.len() {
+        let seen: HashSet<_> = ids().collect();
+        protocol_state.workspaces.retain(|id, workspace| {
+            if seen.contains(id) {
+                return true;
+            }
+
+            remove_workspace_instances(&protocol_state.workspace_groups, workspace);
+            changed = true;
+            false
+        });
     }
-
-    protocol_state.workspaces.retain(|id, workspace| {
-        if seen_workspaces.contains_key(id) {
-            return true;
-        }
-
-        remove_workspace_instances(&protocol_state.workspace_groups, workspace);
-        changed = true;
-        false
-    });
 
     // Remove workspace groups for outputs that no longer exist.
     protocol_state.workspace_groups.retain(|output, data| {

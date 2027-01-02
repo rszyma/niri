@@ -614,17 +614,17 @@ impl State {
         let focused_ws_id = layout.active_workspace().map(|ws| ws.id().get());
 
         // Check for workspace changes.
-        let mut seen = HashSet::new();
+        let mut known = 0;
         let mut need_workspaces_changed = false;
         for (mon, ws_idx, ws) in layout.workspaces() {
             let id = ws.id().get();
-            seen.insert(id);
 
             let Some(ipc_ws) = state.workspaces.get(&id) else {
                 // A new workspace was added.
                 need_workspaces_changed = true;
                 break;
             };
+            known += 1;
 
             // Check for any changes that we can't signal as individual events.
             let output_name = mon.map(|mon| mon.output_name());
@@ -665,7 +665,7 @@ impl State {
         }
 
         // Check if any workspaces were removed.
-        if !need_workspaces_changed && state.workspaces.keys().any(|id| !seen.contains(id)) {
+        if !need_workspaces_changed && known != state.workspaces.len() {
             need_workspaces_changed = true;
         }
 
@@ -714,11 +714,10 @@ impl State {
         let mut batch_change_layouts: Vec<(u64, WindowLayout)> = Vec::new();
 
         // Check for window changes.
-        let mut seen = HashSet::new();
+        let mut known = 0;
         let mut focused_id = None;
         layout.with_windows(|mapped, _, ws_id, window_layout| {
             let id = mapped.id().get();
-            seen.insert(id);
 
             if mapped.is_focused() {
                 focused_id = Some(id);
@@ -729,6 +728,7 @@ impl State {
                 events.push(Event::WindowOpenedOrChanged { window });
                 return;
             };
+            known += 1;
 
             let workspace_id = ws_id.map(|id| id.get());
             let mut changed =
@@ -778,12 +778,15 @@ impl State {
         }
 
         // Check for closed windows.
-        let mut ipc_focused_id = None;
-        for (id, ipc_win) in &state.windows {
-            if !seen.contains(id) {
+        if known != state.windows.len() {
+            let seen: HashSet<_> = layout.windows().map(|(_, m)| m.id().get()).collect();
+            for id in state.windows.keys().filter(|id| !seen.contains(id)) {
                 events.push(Event::WindowClosed { id: *id });
             }
+        }
 
+        let mut ipc_focused_id = None;
+        for (id, ipc_win) in &state.windows {
             if ipc_win.is_focused {
                 ipc_focused_id = Some(id);
             }
