@@ -982,14 +982,19 @@ impl Tty {
 
         let token = niri
             .event_loop
+            .untracked()
             .insert_source(drm_notifier, move |event, meta, state| {
                 let tty = state.backend.tty();
                 match event {
                     DrmEvent::VBlank(crtc) => {
+                        state.niri.on_frame_event();
                         let meta = meta.expect("VBlank events must have metadata");
                         tty.on_vblank(&mut state.niri, node, crtc, meta);
                     }
-                    DrmEvent::Error(error) => warn!("DRM error: {error}"),
+                    DrmEvent::Error(error) => {
+                        state.niri.request_refresh();
+                        warn!("DRM error: {error}");
+                    }
                 };
             })
             .unwrap();

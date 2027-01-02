@@ -248,7 +248,7 @@ impl State {
             && !hide_hotkey_overlay
             && !hide_exit_confirm_dialog
         {
-            self.niri.handled_plain_motion = true;
+            self.niri.handled_plain_event = true;
         } else {
             self.niri.request_refresh();
         }

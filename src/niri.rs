@@ -234,8 +234,8 @@ pub struct Niri {
     pub event_loop: LoopHandle<'static>,
     /// Number of upcoming iterations that need a full refresh.
     pub refreshes_needed: u8,
-    /// Whether this iteration handled pointer motion that does not need a full refresh.
-    pub handled_plain_motion: bool,
+    /// Whether this iteration handled an event that does not need a full refresh.
+    pub handled_plain_event: bool,
     /// Whether nothing was animating or being dragged as of the last full refresh.
     pub is_settled: bool,
     pub scheduler: Scheduler<()>,
@@ -1869,13 +1869,13 @@ impl State {
 
         // The mouse can wake us up thousands of times per second, so don't refresh everything when
         // nothing but the pointer location changed.
-        let handled_plain_motion = mem::take(&mut self.niri.handled_plain_motion);
-        let skip_refresh = handled_plain_motion && self.niri.refreshes_needed == 0;
+        let handled_plain_event = mem::take(&mut self.niri.handled_plain_event);
+        let skip_refresh = handled_plain_event && self.niri.refreshes_needed == 0;
         if skip_refresh {
             self.niri.refresh_pointer_outputs();
             self.niri.refresh_image_copy_cursor_sessions();
         } else {
-            if !handled_plain_motion {
+            if !handled_plain_event {
                 self.niri.request_refresh();
             }
             self.refresh();
@@ -3992,7 +3992,7 @@ impl Niri {
 
             event_loop,
             refreshes_needed: 0,
-            handled_plain_motion: false,
+            handled_plain_event: false,
             is_settled: false,
             scheduler,
             stop_signal,
@@ -5304,6 +5304,7 @@ impl Niri {
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
         let _span = tracy_client::span!("Niri::redraw_queued_outputs");
 
+        let mut redrawn = false;
         while let Some((output, _)) = self.output_state.iter().find(|(_, state)| {
             matches!(
                 state.redraw_state,
@@ -5317,9 +5318,19 @@ impl Niri {
             self.display_handle.flush_clients().unwrap();
 
             self.redraw(backend, &output);
+            redrawn = true;
+        }
 
-            // The redraw updates primary scanout outputs, which the refresh uses.
+        if !redrawn {
+            return;
+        }
+
+        if self.redraw_needs_refresh() {
             self.request_refresh();
+        } else {
+            // The redraw updates primary scanout outputs, which only these steps use.
+            self.refresh_window_states(backend);
+            self.refresh_idle_inhibit();
         }
     }
 
@@ -5761,6 +5772,38 @@ impl Niri {
     /// Two, because some refresh steps use the results of later ones.
     pub fn request_refresh(&mut self) {
         self.refreshes_needed = 2;
+    }
+
+    /// Notes a VBlank or a frame timer, which only change the frame state of an output.
+    pub fn on_frame_event(&mut self) {
+        if self.is_settled && !self.has_unfinished_animations() {
+            self.handled_plain_event = true;
+        } else {
+            self.request_refresh();
+        }
+    }
+
+    fn has_unfinished_animations(&self) -> bool {
+        self.output_state
+            .values()
+            .any(|state| state.unfinished_animations_remain)
+    }
+
+    /// Whether the last redraw could have changed more than which surfaces are visible.
+    fn redraw_needs_refresh(&self) -> bool {
+        #[cfg(feature = "xdp-gnome-screencast")]
+        if !self.casting.casts.is_empty() || !self.casting.pending_dynamic_casts.is_empty() {
+            return true;
+        }
+
+        !self.is_settled
+            || self.has_unfinished_animations()
+            || !self.monitors_active
+            || !matches!(self.lock_state, LockState::Unlocked)
+            || self.ipc_outputs_changed
+            || !self.image_copy_sessions.is_empty()
+            || !self.image_copy_cursor_sessions.is_empty()
+            || self.screencopy_state.queues().next().is_some()
     }
 
     fn update_is_settled(&mut self) {
@@ -6656,7 +6699,9 @@ impl Niri {
         let timer = Timer::from_duration(duration);
         let token = self
             .event_loop
+            .untracked()
             .insert_source(timer, move |_, _, data| {
+                data.niri.on_frame_event();
                 data.niri
                     .on_estimated_vblank_timer(&data.backend, output.clone());
                 TimeoutAction::Drop
@@ -6766,7 +6811,12 @@ impl Niri {
         }
     }
 
-    fn queue_delayed_redraw(&mut self, output: &Output, delay: Duration, redraw_needed: bool) {
+    pub(crate) fn queue_delayed_redraw(
+        &mut self,
+        output: &Output,
+        delay: Duration,
+        redraw_needed: bool,
+    ) {
         let output_state = self.output_state.get_mut(output).unwrap();
         if let Some(token) = output_state.render_delay_timer.take() {
             self.event_loop.remove(token);
@@ -6779,7 +6829,9 @@ impl Niri {
         let deadline = get_monotonic_time() + delay;
         let token = self
             .event_loop
+            .untracked()
             .insert_source(Timer::from_duration(delay), move |_, _, data| {
+                data.niri.on_frame_event();
                 data.niri.on_render_delay_timer(&timer_output, deadline);
                 TimeoutAction::Drop
             })

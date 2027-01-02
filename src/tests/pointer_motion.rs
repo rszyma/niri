@@ -47,6 +47,18 @@ fn wait_for_vblank(f: &mut Fixture) {
     }
 }
 
+fn finish_frame(f: &mut Fixture) {
+    for state in f.niri().output_state.values_mut() {
+        state.redraw_state = RedrawState::Idle;
+    }
+}
+
+fn frame_timer(f: &mut Fixture, redraw_needed: bool) {
+    let output = f.niri_output(1);
+    f.niri()
+        .queue_delayed_redraw(&output, std::time::Duration::ZERO, redraw_needed);
+}
+
 fn motion(f: &mut Fixture, delta: (f64, f64)) {
     f.niri_state()
         .process_input_event(InputEvent::<TestInputBackend>::PointerMotion {
@@ -64,7 +76,7 @@ fn settle(f: &mut Fixture) {
 }
 
 fn will_skip(f: &mut Fixture) -> bool {
-    f.niri().handled_plain_motion && f.niri().refreshes_needed == 0
+    f.niri().handled_plain_event && f.niri().refreshes_needed == 0
 }
 
 fn snapshot(f: &mut Fixture) -> (String, PointContents) {
@@ -96,11 +108,13 @@ fn iterate(f: &mut Fixture) -> bool {
     };
 
     if skip {
+        let refreshes_needed = f.niri().refreshes_needed;
         let before = snapshot(f);
         f.niri_state().refresh_and_flush_clients();
         let after = snapshot(f);
         assert_eq!(before.0, after.0);
         assert!(before.1 == after.1);
+        f.niri().refreshes_needed = refreshes_needed;
     }
     wait_for_vblank(f);
     skip
@@ -115,6 +129,33 @@ fn plain_motion_skips_refresh() {
 
     motion(&mut f, (1., 1.));
     assert!(iterate(&mut f));
+}
+
+#[test]
+fn frame_timer_and_redraw_skip_refresh() {
+    let mut f = set_up();
+    let _ = open_window(&mut f);
+    f.niri_state().move_cursor(Point::from((400., 400.)));
+    settle(&mut f);
+
+    frame_timer(&mut f, true);
+    assert!(iterate(&mut f));
+    // The redraw must not have requested a refresh either.
+    motion(&mut f, (1., 1.));
+    assert!(iterate(&mut f));
+}
+
+#[test]
+fn frame_timer_during_animation_refreshes() {
+    let mut f = set_up();
+    let _ = open_window(&mut f);
+    settle(&mut f);
+
+    let output = f.niri_output(1);
+    let state = f.niri().output_state.get_mut(&output).unwrap();
+    state.unfinished_animations_remain = true;
+    frame_timer(&mut f, false);
+    assert!(!iterate(&mut f));
 }
 
 #[test]
@@ -172,6 +213,7 @@ enum Op {
     Open,
     Close,
     Redraw,
+    FrameTimer(bool),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -186,7 +228,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::FocusLeft),
         1 => Just(Op::Open),
         1 => Just(Op::Close),
-        1 => Just(Op::Redraw),
+        3 => Just(Op::Redraw),
+        3 => any::<bool>().prop_map(Op::FrameTimer),
     ]
 }
 
@@ -246,7 +289,11 @@ proptest! {
                         client.connection.flush().unwrap();
                     }
                 }
-                Op::Redraw => f.niri().queue_redraw_all(),
+                Op::Redraw => {
+                    finish_frame(&mut f);
+                    f.niri().queue_redraw_all();
+                }
+                Op::FrameTimer(redraw_needed) => frame_timer(&mut f, redraw_needed),
             }
             if with_motion {
                 motion(&mut f, (1., 0.));
